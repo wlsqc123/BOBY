@@ -66,20 +66,41 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
         {
             unsigned char *packet_ptr = ex_over->m_packetbuf;
             int num_data = num_bytes + arr_player[key].m_prev_size;
-            int packet_size = packet_ptr[0];
+            bool invalid_packet = false;
 
-            while (num_data >= packet_size)
+            // 패킷 헤더의 size 필드는 int(4바이트)이므로 4바이트가 모두 도착한 뒤에만 읽는다.
+            while (num_data >= PACKET_SIZE_FIELD)
             {
+                int packet_size;
+                memcpy(&packet_size, packet_ptr, PACKET_SIZE_FIELD);
+
+                // size + type 보다 작거나 버퍼보다 크면 정상 패킷이 아니다.
+                // (0 이하면 무한 루프, MAX_BUFFER 초과면 영원히 완성되지 않음)
+                if (packet_size < MIN_PACKET_SIZE || packet_size > MAX_BUFFER)
+                {
+                    invalid_packet = true;
+                    break;
+                }
+
+                if (num_data < packet_size)
+                    break; // 불완전한 패킷: 나머지가 올 때까지 대기
+
                 process_packet(key, packet_ptr);
                 num_data -= packet_size;
                 packet_ptr += packet_size;
-                if (0 >= num_data)
-                    break;
-                packet_size = packet_ptr[0];
             }
+
+            if (invalid_packet)
+            {
+                cout << "invalid packet size from player " << key << ", disconnect" << endl;
+                disconnect(key);
+                break;
+            }
+
             arr_player[key].m_prev_size = num_data;
-            if (0 != num_data)
-                memcpy(ex_over->m_packetbuf, packet_ptr, num_data);
+            // 처리하지 못한 나머지를 버퍼 앞으로 옮긴다. 영역이 겹칠 수 있으므로 memmove 사용.
+            if (0 != num_data && packet_ptr != ex_over->m_packetbuf)
+                memmove(ex_over->m_packetbuf, packet_ptr, num_data);
             do_recv(key);
 
             break;
@@ -139,7 +160,7 @@ void LobbyMgr::disconnect(int p_id)
 {
     {
         lock_guard<mutex> gl{arr_player[p_id].m_slock};
-        if (arr_player[p_id].m_state = PLST_FREE)
+        if (arr_player[p_id].m_state == PLST_FREE)
             return;
         closesocket(arr_player[p_id].m_socket);
         arr_player[p_id].m_state = PLST_FREE;

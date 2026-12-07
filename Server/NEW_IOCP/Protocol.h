@@ -27,6 +27,8 @@ enum ObjectState
 };
 
 constexpr int MAX_BUFFER = 4096; // 버퍼 최대 크기
+constexpr int PACKET_SIZE_FIELD = sizeof(int);            // 모든 패킷의 첫 필드 int size
+constexpr int MIN_PACKET_SIZE = sizeof(int) + sizeof(int); // size + type
 
 //monster
 constexpr int NUM_MAGMA_MONSTERS = 9; // 마그마 수
