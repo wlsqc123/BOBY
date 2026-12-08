@@ -1,0 +1,95 @@
+name: Build
+
+# 서버, 3D 클라이언트(Veles), 2D 테스트 클라이언트를 실제 MSVC 로 빌드하고,
+# 공용 코드(Common)와 테스트 클라이언트의 테스트를 Linux 에서 돌린다.
+# 컴파일 오류와 경고는 annotation 으로 남겨서 커밋 / PR 화면에서 바로 볼 수 있다.
+
+on:
+  push:
+    branches: [main, 'claude/**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Summary header
+        shell: pwsh
+        run: |
+          "| Project | Result | Errors | Warnings |" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "|---|---|---|---|" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Server (TCPServer, Debug x64)
+        id: server
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          msbuild Server/NEW_IOCP/TCPServer.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 2>&1 | Tee-Object build-server.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name Server -Log build-server.log -ExitCode $code
+          exit $code
+
+      # Veles 는 VS2019 툴셋(v142)으로 되어 있으나 러너에는 VS2022(v143)만 있어서 툴셋만 바꿔 빌드한다.
+      - name: Veles 3D client (Debug x64)
+        id: veles
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          msbuild Veles/Veles.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 /p:PlatformToolset=v143 2>&1 | Tee-Object build-veles.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name Veles -Log build-veles.log -ExitCode $code
+          exit $code
+
+      - name: Veles/source copy (Debug x64)
+        id: veles_source
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          msbuild Veles/source/Veles.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 /p:PlatformToolset=v143 2>&1 | Tee-Object build-veles-source.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name Veles-source -Log build-veles-source.log -ExitCode $code
+          exit $code
+
+      - name: TestClient2D (CMake, Debug x64)
+        id: testclient
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cmake -S Server/TestClient2D -B build-testclient -G "Visual Studio 17 2022" -A x64 2>&1 | Tee-Object build-testclient.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            cmake --build build-testclient --config Debug -- /m /nologo /v:minimal 2>&1 | Tee-Object -Append build-testclient.log
+            $code = $LASTEXITCODE
+          }
+          ./.github/scripts/report-build.ps1 -Name TestClient2D -Log build-testclient.log -ExitCode $code
+          exit $code
+
+      - name: Result
+        if: always()
+        shell: pwsh
+        run: |
+          $results = [ordered]@{
+            'Server'       = '${{ steps.server.outcome }}'
+            'Veles'        = '${{ steps.veles.outcome }}'
+            'Veles/source' = '${{ steps.veles_source.outcome }}'
+            'TestClient2D' = '${{ steps.testclient.outcome }}'
+          }
+          $failed = @($results.GetEnumerator() | Where-Object { $_.Value -ne 'success' })
+          $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
+          Write-Output "::notice title=MSVC builds::$line"
+          if ($failed.Count -gt 0) { exit 1 }
+
+  linux-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run tests (Common ring buffer, TestClient2D session)
+        run: |
+          cmake -S Server/TestClient2D -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build -j
+          cd build && ctest --output-on-failure
