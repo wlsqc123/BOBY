@@ -1,6 +1,7 @@
 name: Build
 
 # 서버, 3D 클라이언트(Veles), 2D 테스트 클라이언트를 실제 MSVC 로 빌드하고,
+# (Veles/source 는 include/ 폴더가 없는 소스 사본이라 빌드 대상에서 제외)
 # 공용 코드(Common)와 테스트 클라이언트의 테스트를 Linux 에서 돌린다.
 # 컴파일 오류와 경고는 annotation 으로 남겨서 커밋 / PR 화면에서 바로 볼 수 있다.
 
@@ -14,7 +15,7 @@ jobs:
   windows-msvc:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: microsoft/setup-msbuild@v2
 
@@ -45,16 +46,6 @@ jobs:
           ./.github/scripts/report-build.ps1 -Name Veles -Log build-veles.log -ExitCode $code
           exit $code
 
-      - name: Veles/source copy (Debug x64)
-        id: veles_source
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          msbuild Veles/source/Veles.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 /p:PlatformToolset=v143 2>&1 | Tee-Object build-veles-source.log
-          $code = $LASTEXITCODE
-          ./.github/scripts/report-build.ps1 -Name Veles-source -Log build-veles-source.log -ExitCode $code
-          exit $code
-
       - name: TestClient2D (CMake, Debug x64)
         id: testclient
         continue-on-error: true
@@ -76,7 +67,6 @@ jobs:
           $results = [ordered]@{
             'Server'       = '${{ steps.server.outcome }}'
             'Veles'        = '${{ steps.veles.outcome }}'
-            'Veles/source' = '${{ steps.veles_source.outcome }}'
             'TestClient2D' = '${{ steps.testclient.outcome }}'
           }
           $failed = @($results.GetEnumerator() | Where-Object { $_.Value -ne 'success' })
@@ -87,7 +77,7 @@ jobs:
   linux-tests:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build and run tests (Common ring buffer, TestClient2D session)
         run: |
           cmake -S Server/TestClient2D -B build -DCMAKE_BUILD_TYPE=Debug
