@@ -64,43 +64,20 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
         {
         case OP_RECV:
         {
-            unsigned char *packet_ptr = ex_over->m_packetbuf;
-            int num_data = num_bytes + arr_player[key].m_prev_size;
-            bool invalid_packet = false;
+            auto &ring = arr_player[key].m_recv_ring;
+            ring.CommitWrite(num_bytes); // WSARecv 가 링 버퍼에 직접 쓴 만큼 write 위치 이동
 
-            // 패킷 헤더의 size 필드는 int(4바이트)이므로 4바이트가 모두 도착한 뒤에만 읽는다.
-            while (num_data >= PACKET_SIZE_FIELD)
-            {
-                int packet_size;
-                memcpy(&packet_size, packet_ptr, PACKET_SIZE_FIELD);
-
-                // size + type 보다 작거나 버퍼보다 크면 정상 패킷이 아니다.
-                // (0 이하면 무한 루프, MAX_BUFFER 초과면 영원히 완성되지 않음)
-                if (packet_size < MIN_PACKET_SIZE || packet_size > MAX_BUFFER)
-                {
-                    invalid_packet = true;
-                    break;
-                }
-
-                if (num_data < packet_size)
-                    break; // 불완전한 패킷: 나머지가 올 때까지 대기
-
-                process_packet(key, packet_ptr);
-                num_data -= packet_size;
-                packet_ptr += packet_size;
-            }
-
-            if (invalid_packet)
+            // 완전한 패킷만 꺼내 처리한다. 불완전한 패킷은 링 버퍼에 그대로 남는다(복사 없음).
+            // size 가 [size+type, MAX_BUFFER] 를 벗어나면 비정상 패킷이다.
+            bool valid = ring.DispatchPackets(MIN_PACKET_SIZE, MAX_BUFFER,
+                                              [&](unsigned char *packet) { process_packet(key, packet); });
+            if (!valid)
             {
                 cout << "invalid packet size from player " << key << ", disconnect" << endl;
                 disconnect(key);
                 break;
             }
 
-            arr_player[key].m_prev_size = num_data;
-            // 처리하지 못한 나머지를 버퍼 앞으로 옮긴다. 영역이 겹칠 수 있으므로 memmove 사용.
-            if (0 != num_data && packet_ptr != ex_over->m_packetbuf)
-                memmove(ex_over->m_packetbuf, packet_ptr, num_data);
             do_recv(key);
 
             break;
@@ -118,7 +95,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             if (-1 != c_id)
             {
                 arr_player[c_id].m_recv_over.m_op = OP_RECV;
-                arr_player[c_id].m_prev_size = 0;
+                arr_player[c_id].m_recv_ring.Reset();
                 CreateIoCompletionPort(
                     reinterpret_cast<HANDLE>(arr_player[c_id].m_socket), h_iocp, c_id, 0);
 
@@ -188,13 +165,26 @@ void LobbyMgr::display_error(const char *msg, int err_no)
 
 void LobbyMgr::do_recv(int key)
 {
-    arr_player[key].m_recv_over.m_wsabuf[0].buf =
-        reinterpret_cast<char *>(arr_player[key].m_recv_over.m_packetbuf)
-        + arr_player[key].m_prev_size;
-    arr_player[key].m_recv_over.m_wsabuf[0].len = MAX_BUFFER - arr_player[key].m_prev_size;
+    // 링 버퍼의 빈 공간을 받는다. write 위치가 버퍼 끝 근처면 [write~끝], [0~read] 두 구간이 된다.
+    char *bufs[2];
+    int lens[2];
+    int buf_count = arr_player[key].m_recv_ring.GetWritableRegions(bufs, lens);
+    if (0 == buf_count)
+    {
+        // 패킷 최대 크기가 버퍼 크기 이하라서 정상이라면 일어나지 않는다.
+        cout << "recv buffer full for player " << key << ", disconnect" << endl;
+        disconnect(key);
+        return;
+    }
+    for (int i = 0; i < buf_count; ++i)
+    {
+        arr_player[key].m_recv_over.m_wsabuf[i].buf = bufs[i];
+        arr_player[key].m_recv_over.m_wsabuf[i].len = lens[i];
+    }
+
     memset(&arr_player[key].m_recv_over.m_over, 0, sizeof(arr_player[key].m_recv_over.m_over));
     DWORD r_flag = 0;
-    int ret = WSARecv(arr_player[key].m_socket, arr_player[key].m_recv_over.m_wsabuf, 1,
+    int ret = WSARecv(arr_player[key].m_socket, arr_player[key].m_recv_over.m_wsabuf, buf_count,
                       nullptr, &r_flag, &arr_player[key].m_recv_over.m_over, nullptr);
     if (0 != ret)
     {

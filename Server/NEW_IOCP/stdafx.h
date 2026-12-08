@@ -16,6 +16,7 @@
 
 #include "_pack.h"
 #include "Protocol.h"
+#include "RecvRingBuffer.h"
 
 #include <tchar.h>
 
@@ -78,7 +79,7 @@ enum WALL_TYPE { wall, fence };
 struct EX_OVER
 {
     WSAOVERLAPPED m_over;
-    WSABUF m_wsabuf[1];
+    WSABUF m_wsabuf[2]; // 수신 시 링 버퍼의 빈 구간이 둘로 나뉠 수 있어 2개
     unsigned char m_packetbuf[MAX_BUFFER];
     OP_TYPE m_op;
     SOCKET m_csocket; // OP_ACCEPT������ ���
@@ -112,8 +113,8 @@ struct Player
     atomic<PL_STATE> m_state;
     SOCKET m_socket;
 
-    EX_OVER m_recv_over;
-    int m_prev_size;
+    EX_OVER m_recv_over;                    // 수신용 OVERLAPPED (데이터는 m_recv_ring 에 받음)
+    RecvRingBuffer<MAX_BUFFER> m_recv_ring; // 수신 링 버퍼
 
     ////////
     int r_id;
