@@ -133,7 +133,8 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             }
             else
             {
-                closesocket(arr_player[c_id].m_socket);
+                // 빈 슬롯이 없으면 c_id == -1 이므로 arr_player 대신 accept 된 소켓을 직접 닫는다.
+                closesocket(ex_over->m_csocket);
             }
 
             memset(&ex_over->m_over, 0, sizeof(ex_over->m_over));
@@ -336,7 +337,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 
 int LobbyMgr::get_new_player_id(SOCKET p_socket)
 {
-    for (int i = 0; i <= MAX_USERS; ++i)
+    for (int i = 0; i < MAX_USERS; ++i)
     {
         lock_guard<mutex> lg{arr_player[i].m_slock};
         if (PLST_FREE == arr_player[i].m_state)
