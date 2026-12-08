@@ -229,7 +229,7 @@ private:
                 snap.playTime = ended_ ? 42 : 0;
                 for (int i = 0; i < MAX_NUM_PLAYER; ++i)
                 {
-                    snap.players[i].id = static_cast<WORD>(i);
+                    snap.players[i].id = static_cast<unsigned short>(i);
                     snap.players[i].position = pos_[i];
                     snap.players[i].ammoCount = static_cast<short>(ammo_[i]);
                     snap.players[i].status.healthPoints = 100;

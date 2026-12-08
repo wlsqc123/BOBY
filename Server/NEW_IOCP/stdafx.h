@@ -15,8 +15,8 @@
 #include <DirectXCollision.h>
 
 #include "_pack.h"
-#include "Protocol.h"
-#include "RecvRingBuffer.h"
+#include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
+#include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
 
 #include <tchar.h>
 

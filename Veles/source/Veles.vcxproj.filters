@@ -195,7 +195,7 @@
     <ClInclude Include="Font.h">
       <Filter>Object</Filter>
     </ClInclude>
-    <ClInclude Include="..\Server\NEW_IOCP\Protocol.h" />
+    <ClInclude Include="..\..\Common\Protocol.h" />
     <ClInclude Include="SceneEnding.h">
       <Filter>Scene</Filter>
     </ClInclude>

@@ -820,8 +820,8 @@
         <ClInclude Include="MathUtil\Vector2.h"/>
         <ClInclude Include="MathUtil\Vector3.h"/>
         <ClInclude Include="MathUtil\Vector4.h"/>
-        <ClInclude Include="Protocol.h"/>
-        <ClInclude Include="RecvRingBuffer.h"/>
+        <ClInclude Include="..\..\Common\Protocol.h"/>
+        <ClInclude Include="..\..\Common\RecvRingBuffer.h"/>
         <ClInclude Include="stdafx.h"/>
         <ClInclude Include="_pack.h"/>
     </ItemGroup>

@@ -39,8 +39,8 @@ int ServerMgr::recvn(SOCKET s, char* buf, int len, int flags)
 void ServerMgr::ProcessPacket()
 {
     if (SCpacket_ingame.type == SC_SET_ID_PACKET) {
-        myID = SCpacket_ingame.id;
-        CSpacket_ingame.id = myID;
+        myID = SCpacket_ingame.playerId;
+        CSpacket_ingame.playerId = myID;
     }
 }
 

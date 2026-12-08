@@ -3,8 +3,8 @@
 3D 클라이언트(`Veles`) 없이 서버(`Server/NEW_IOCP`)의 로비·게임 로직을 확인하기 위한 도구입니다.
 게임 화면을 위에서 내려다본 2D로 보여 주고, 서버가 보내는 스냅샷을 그대로 그립니다.
 
-- 패킷 정의는 서버의 `Protocol.h`를 그대로 include 합니다 (`ProtocolShim.h`). 복사본이 없어서 서버와 어긋나지 않습니다.
-- 수신은 서버와 같은 `RecvRingBuffer.h`로 패킷 경계를 나눕니다 (TCP 단편화 대응).
+- 패킷 정의는 서버·Veles와 같은 `Common/Protocol.h`를 include 합니다 (`ProtocolShim.h`). 복사본이 없어서 서버와 어긋나지 않습니다.
+- 수신은 서버와 같은 `Common/RecvRingBuffer.h`로 패킷 경계를 나눕니다 (TCP 단편화 대응).
 - 서버는 **4명이 모두 Ready 해야** 게임을 시작하므로, 봇 연결(기본 3개)을 함께 띄웁니다.
 
 ## 파일
@@ -13,7 +13,7 @@
 |---|---|
 | `TestClient2D.cpp` | Win32 GDI 창, 입력, 그리기 (Windows 전용) |
 | `GameSession.h` | 서버 연결 1개: 논블로킹 소켓, 패킷 처리, 상태 (Windows / Linux 공용) |
-| `ProtocolShim.h` | 서버 `Protocol.h`를 include 하기 위한 `Vector3`, `WORD` 정의 |
+| `ProtocolShim.h` | `Common/Protocol.h`를 include 하기 위한 `Vector3` 정의 (float 3개) |
 | `Tests/GameSessionTest.cpp` | mock 서버로 로비 → 게임 → 엔딩 흐름을 검증하는 테스트 (Linux) |
 
 ## 빌드 (Windows)
@@ -98,4 +98,4 @@ cmake -S Server/TestClient2D -B build && cmake --build build && (cd build && cte
 ```
 
 - `GameSessionTest`: 4명 접속 → 로비 → Ready → 인덱스 배정 → 이동(W 20번 = z+100) → 사격 → 엔딩, 비정상 크기 헤더 시 연결 종료, 알 수 없는 타입 무시
-- `RecvRingBufferTest`: 서버 링 버퍼 단위 테스트 (`Server/NEW_IOCP/Tests`)
+- `RecvRingBufferTest`: 공용 링 버퍼 단위 테스트 (`Common/Tests`)

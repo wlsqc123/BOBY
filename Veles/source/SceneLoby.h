@@ -30,7 +30,7 @@ private:
 	D3D12_RECT		m_d3dScissorRect = { 0, 0, FRAME_BUFFER_WIDTH , FRAME_BUFFER_HEIGHT };
 
 	POINT			cursorPos;
-	WEAPON_TYPE		glWeaponType = WEAPON_RIFLE;
+	WEAPON_TYPE		glWeaponType = WeaponRifle;
 	
 	UITexture* glRifleIcon;
 	UITexture* glSniperIcon;

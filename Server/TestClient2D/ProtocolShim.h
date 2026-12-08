@@ -1,10 +1,10 @@
 #pragma once
 
-// 서버의 Protocol.h 를 그대로 include 하기 위한 준비.
+// 공용 패킷 정의(Common/Protocol.h)를 include 하기 위한 준비.
 //
-// Protocol.h 는 Vector3 (서버의 MathUtil, DirectX::XMFLOAT3 상속) 와 WORD 를 사용한다.
-// 테스트 클라이언트는 패킷 데이터만 필요하므로 같은 메모리 배치(float 3개)를 가진
-// 단순 구조체로 대신한다. 이렇게 하면 패킷 정의를 복사하지 않고 서버와 공유할 수 있다.
+// Protocol.h 는 Vector3 를 사용한다. 서버와 Veles 는 MathUtil 의 Vector3(DirectX::XMFLOAT3 상속)를 쓰지만,
+// 테스트 클라이언트는 패킷 데이터만 필요하므로 같은 메모리 배치(float 3개)를 가진 단순 구조체로 대신한다.
+// (크기는 Protocol.h 의 static_assert 가 검사한다)
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
@@ -18,9 +18,6 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
-#else
-#include <cstdint>
-typedef std::uint16_t WORD;
 #endif
 
 struct Vector3
@@ -29,11 +26,9 @@ struct Vector3
     float y;
     float z;
 };
-static_assert(sizeof(Vector3) == 12, "Vector3 must match DirectX::XMFLOAT3 layout");
 
-#include "../NEW_IOCP/Protocol.h"
+#include "../../Common/Protocol.h"
 
 // 서버가 보내는 패킷 중 가장 큰 것 (수신 버퍼 크기와 패킷 검증에 사용)
 constexpr int MAX_SC_PACKET_SIZE = static_cast<int>(
     sizeof(sc_ingame_packet) > sizeof(sc_lobby_packet) ? sizeof(sc_ingame_packet) : sizeof(sc_lobby_packet));
-static_assert(MAX_SC_PACKET_SIZE <= MAX_BUFFER, "server send buffer (MAX_BUFFER) must hold the largest packet");

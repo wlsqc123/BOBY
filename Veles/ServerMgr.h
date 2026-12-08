@@ -7,7 +7,7 @@
 #include <conio.h>
 #include <directxmath.h>
 #include "stdafx.h"
-#include "..\Server\NEW_IOCP\Protocol.h"
+#include "../Common/Protocol.h" // packet definitions shared with the server
 
 #define SERVERIP	"127.0.0.1"
 #define SERVERPORT	9000

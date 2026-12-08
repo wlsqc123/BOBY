@@ -24,8 +24,8 @@ else()
     target_compile_options(GameSessionTest PRIVATE -UNDEBUG) # assert 사용
     add_test(NAME GameSessionTest COMMAND GameSessionTest)
 
-    add_executable(RecvRingBufferTest ../NEW_IOCP/Tests/RecvRingBufferTest.cpp)
-    target_include_directories(RecvRingBufferTest PRIVATE ../NEW_IOCP)
+    add_executable(RecvRingBufferTest ../../Common/Tests/RecvRingBufferTest.cpp)
+    target_include_directories(RecvRingBufferTest PRIVATE ../../Common)
     target_compile_options(RecvRingBufferTest PRIVATE -UNDEBUG)
     add_test(NAME RecvRingBufferTest COMMAND RecvRingBufferTest)
 endif()

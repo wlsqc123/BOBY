@@ -7,7 +7,7 @@ Item::Item(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* pd3dCommandList,
 {
 	worldMatrix = Matrix4x4::identity;
 	isAlive = false;
-	itemType = ITEM_TYPE::ITEM_ATTACK_SPEEDUP;
+	itemType = ITEM_TYPE::ItemAttackSpeedUp;
 
 	CTexture* pEffectTexture = new CTexture(1, RESOURCE_TEXTURE2D, 0, 1);
 	pEffectTexture->LoadTextureFromFile(pd3dDevice, pd3dCommandList, L"Image/item.dds", RESOURCE_TEXTURE2D, 0);

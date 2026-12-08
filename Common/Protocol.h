@@ -1,5 +1,14 @@
 #pragma once
 
+// 서버(Server/NEW_IOCP)와 클라이언트(Veles, Server/TestClient2D)가 함께 쓰는 패킷 정의.
+// 이 파일 하나만 고치면 양쪽에 반영된다. 복사해서 쓰지 말 것.
+//
+// 포함하기 전에 Vector3 가 선언되어 있어야 한다.
+//  - 서버 / Veles : MathUtil 의 Vector3 (DirectX::XMFLOAT3 상속)
+//  - TestClient2D : float x, y, z 만 가진 구조체 (ProtocolShim.h)
+// 어느 쪽이든 float 3개(12바이트)여야 패킷 배치가 같아진다.
+static_assert(sizeof(Vector3) == 12, "Vector3 must be 3 floats (12 bytes) so packet layouts match");
+
 enum ObjectType
 {
     NoneType,
@@ -144,7 +153,7 @@ struct attack_packet
 
 struct player_packet
 {
-    WORD id;
+    unsigned short id; // Windows 의 WORD 와 같은 타입
     Vector3 position;
     Vector3 lookDirection;
     Vector3 cameraLook;
@@ -159,7 +168,7 @@ struct player_packet
 
 struct NPCInfo
 {
-    WORD id;
+    unsigned short id; // Windows 의 WORD 와 같은 타입
     Vector3 position;
     Vector3 lookDirection;
     int healthPoints;
@@ -169,7 +178,7 @@ struct NPCInfo
 
 struct InteractionPacket
 {
-    WORD id;
+    unsigned short id; // Windows 의 WORD 와 같은 타입
     Vector3 position;
     Vector3 lookDirection;
     ObjectState state;
@@ -223,3 +232,9 @@ struct cs_lobby_packet
     bool isReady;
     WEAPON_TYPE weaponType;
 };
+
+// 서버는 MAX_BUFFER 크기의 버퍼로 보내고 받으므로 모든 패킷이 그 안에 들어가야 한다.
+static_assert(sizeof(sc_ingame_packet) <= MAX_BUFFER, "sc_ingame_packet exceeds MAX_BUFFER");
+static_assert(sizeof(cs_ingame_packet) <= MAX_BUFFER, "cs_ingame_packet exceeds MAX_BUFFER");
+static_assert(sizeof(sc_lobby_packet) <= MAX_BUFFER, "sc_lobby_packet exceeds MAX_BUFFER");
+static_assert(sizeof(cs_lobby_packet) <= MAX_BUFFER, "cs_lobby_packet exceeds MAX_BUFFER");

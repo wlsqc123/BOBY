@@ -460,15 +460,15 @@ UIMagazine::UIMagazine(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* pd3d
 	UITexture* guntex;
 	switch (type)
 	{
-	case WEAPON_RIFLE:
+	case WeaponRifle:
 		guntex = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/rifleTex.dds", pos, Vector2(0.15, 0.25), Vector2(1, 1), shader);
 		uiNumHp.push_back(guntex);
 		break;
-	case WEAPON_SNIPER:
+	case WeaponSniper:
 		guntex = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/sniperTex.dds", pos, Vector2(0.15, 0.25), Vector2(1, 1), shader);
 		uiNumHp.push_back(guntex);
 		break;
-	case WEAPON_SHOTGUN:
+	case WeaponShotgun:
 		guntex = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/shotgunTex.dds", pos, Vector2(0.15, 0.25), Vector2(1, 1), shader);
 		uiNumHp.push_back(guntex);
 		break;

@@ -89,10 +89,10 @@
     <ClInclude Include="stdafx.h">
       <Filter>stdafx</Filter>
     </ClInclude>
-    <ClInclude Include="Protocol.h">
+    <ClInclude Include="..\..\Common\Protocol.h">
       <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
-    <ClInclude Include="RecvRingBuffer.h">
+    <ClInclude Include="..\..\Common\RecvRingBuffer.h">
       <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
     <ClInclude Include="mapData.h">

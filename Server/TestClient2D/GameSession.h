@@ -12,7 +12,7 @@
 //      4) 게임 종료                              -> SC_GAME_TO_ENDING_PACKET
 
 #include "ProtocolShim.h"
-#include "../NEW_IOCP/RecvRingBuffer.h"
+#include "../../Common/RecvRingBuffer.h"
 
 #include <cstddef>
 #include <cstdio>

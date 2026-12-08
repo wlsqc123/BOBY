@@ -349,7 +349,7 @@ void CPlayer::DrawInventory(bool isDraw)
 
 void CPlayer::SetItem(ITEM_TYPE item)
 {
-	if (item == ITEM_TYPE::ITEM_MAXHPUP || item == ITEM_TYPE::ITEM_MONSTER_SLOW)
+	if (item == ITEM_TYPE::ItemMaxHpUp || item == ITEM_TYPE::ItemMonsterSlow)
 	{
 		activeItem->SetIsAlive(true);
 		activeItem->SetFrameCount(item);
@@ -460,7 +460,7 @@ CRiflePlayer::CRiflePlayer(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* 
 	SetCameraUpdatedContext(pTerrain);
 
 	playerHpUi = new UIPlayerHp(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
-	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader, WEAPON_RIFLE);
+	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader, WeaponRifle);
 	playerInventory = new Inventory(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
 	activeItemUI = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/active.dds", Vector2(0.6, -0.85), Vector2(0.135f, 0.24f), Vector2(1, 1), uiShader);
 	activeItem = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/item.dds", Vector2(0.6, -0.85), Vector2(0.09f, 0.16f), Vector2(3, 3), uiShader);
@@ -577,7 +577,7 @@ CShotgunPlayer::CShotgunPlayer(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandLi
 	attackSpeed = 0.5f;
 
 	playerHpUi = new UIPlayerHp(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
-	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WEAPON_SHOTGUN);
+	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WeaponShotgun);
 	playerInventory = new Inventory(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
 	activeItemUI = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/active.dds", Vector2(0.6, -0.85), Vector2(0.135f, 0.24f), Vector2(1, 1), uiShader);
 	activeItem = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/item.dds", Vector2(0.6, -0.85), Vector2(0.09f, 0.16f), Vector2(3, 3), uiShader);
@@ -699,7 +699,7 @@ CGrenadelauncherPlayer::CGrenadelauncherPlayer(ID3D12Device* pd3dDevice, ID3D12G
 	attackSpeed = 0.15;
 
 	playerHpUi = new UIPlayerHp(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
-	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WEAPON_SHOTGUN);
+	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WeaponShotgun);
 	playerInventory = new Inventory(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
 	activeItemUI = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/active.dds", Vector2(0.6, -0.85), Vector2(0.135f, 0.24f), Vector2(1, 1), uiShader);
 	activeItem = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/item.dds", Vector2(0.6, -0.85), Vector2(0.09f, 0.16f), Vector2(3, 3), uiShader);
@@ -820,7 +820,7 @@ CSniperPlayer::CSniperPlayer(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList
 	attackSpeed = 1.0f;
 
 	playerHpUi = new UIPlayerHp(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
-	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WEAPON_SNIPER);
+	playerMagazineUi = new UIMagazine(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, maxBullet, uiShader,WeaponSniper);
 	playerInventory = new Inventory(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, uiShader);
 	activeItemUI = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/active.dds", Vector2(0.6, -0.85), Vector2(0.135f, 0.24f), Vector2(1, 1), uiShader);
 	activeItem = new UITexture(pd3dDevice, pd3dCommandList, pd3dGraphicsRootSignature, L"Image/item.dds", Vector2(0.6, -0.85), Vector2(0.09f, 0.16f), Vector2(3, 3), uiShader);
