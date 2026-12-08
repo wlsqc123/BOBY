@@ -25,11 +25,14 @@ jobs:
           "| Project | Result | Errors | Warnings |" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "|---|---|---|---|" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Server (TCPServer, Debug x64)
+      # 프로젝트는 Debug CRT DLL(/MDd)을 쓰므로 Visual Studio 가 없는 PC 에서도 실행되도록
+      # 정적 디버그 CRT(/MTd)로 바꿔서 빌드한다. (_CL_ 은 명령줄 뒤에 붙어 프로젝트 설정을 덮어씀)
+      - name: Server (TCPServer, Debug x64, static CRT)
         id: server
         continue-on-error: true
         shell: pwsh
         run: |
+          $env:_CL_ = '/MTd'
           msbuild Server/NEW_IOCP/TCPServer.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 2>&1 | Tee-Object build-server.log
           $code = $LASTEXITCODE
           ./.github/scripts/report-build.ps1 -Name Server -Log build-server.log -ExitCode $code
@@ -46,7 +49,7 @@ jobs:
           ./.github/scripts/report-build.ps1 -Name Veles -Log build-veles.log -ExitCode $code
           exit $code
 
-      - name: TestClient2D (CMake, Debug x64)
+      - name: TestClient2D (CMake, Release x64, static CRT)
         id: testclient
         continue-on-error: true
         shell: pwsh
@@ -54,11 +57,38 @@ jobs:
           cmake -S Server/TestClient2D -B build-testclient -G "Visual Studio 17 2022" -A x64 2>&1 | Tee-Object build-testclient.log
           $code = $LASTEXITCODE
           if ($code -eq 0) {
-            cmake --build build-testclient --config Debug -- /m /nologo /v:minimal 2>&1 | Tee-Object -Append build-testclient.log
+            cmake --build build-testclient --config Release -- /m /nologo /v:minimal 2>&1 | Tee-Object -Append build-testclient.log
             $code = $LASTEXITCODE
           }
           ./.github/scripts/report-build.ps1 -Name TestClient2D -Log build-testclient.log -ExitCode $code
           exit $code
+
+      - name: Package
+        if: always()
+        shell: pwsh
+        run: |
+          $pkg = 'package/BOBY-windows-x64'
+          New-Item -ItemType Directory -Force "$pkg/server/mapImage", "$pkg/testclient", "$pkg/veles" | Out-Null
+          function Copy-Built($pattern, $from, $to) {
+            $f = Get-ChildItem -Path $from -Recurse -Filter $pattern -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($f) { Copy-Item $f.FullName $to; Write-Output "packaged $($f.FullName)" }
+            else { Write-Output "::warning title=Package::$pattern not found under $from" }
+          }
+          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP' "$pkg/server"
+          Copy-Item 'Server/NEW_IOCP/mapImage/*.raw' "$pkg/server/mapImage"
+          Copy-Built 'TestClient2D.exe' 'build-testclient' "$pkg/testclient"
+          Copy-Built 'Veles.exe' 'Veles' "$pkg/veles"
+          Copy-Item '.github/package/README.txt' $pkg
+          Get-ChildItem -Recurse $pkg | ForEach-Object { Write-Output "$($_.FullName.Substring((Resolve-Path package).Path.Length)) $($_.Length)" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: BOBY-windows-x64
+          path: package/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Result
         if: always()

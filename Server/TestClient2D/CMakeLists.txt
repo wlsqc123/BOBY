@@ -7,6 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
     # 소스 주석이 UTF-8 이므로 CP949 로 읽지 않도록 지정
     add_compile_options(/utf-8 /W3)
+    # C 런타임을 정적으로 링크해서 VC++ 재배포 패키지 없이 exe 하나로 실행되게 한다
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 if(WIN32)
