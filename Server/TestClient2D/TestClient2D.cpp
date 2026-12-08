@@ -1,0 +1,808 @@
+// BOBY 서버용 2D 테스트 클라이언트 (Windows, Win32 GDI)
+//
+// 서버의 게임 로직을 3D 클라이언트 없이 위에서 내려다보는 2D 화면으로 확인하기 위한 도구.
+//  - 서버는 4명이 모두 Ready 해야 게임을 시작하므로, 봇 연결(기본 3개)을 함께 띄운다.
+//  - 이동은 lookDirection 을 (0,0,1) 로 고정해서 보내므로 W/A/S/D 가 월드 +Z/-X/-Z/+X 방향이 된다.
+//  - 조준(cameraLook)은 마우스 방향. 커서 근처 몬스터가 있으면 그 몬스터의 3D 위치를 조준한다.
+//
+// 사용법: TestClient2D.exe [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 3] [--weapon rifle|sniper|shotgun]
+
+#include "GameSession.h"
+
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdlib>
+#include <cwchar>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace
+{
+// ---------------------------------------------------------------- 설정
+
+struct Config
+{
+    std::string ip = "127.0.0.1";
+    int port = 9000; // 서버 SERVERPORT
+    std::string name = "tester";
+    int bots = MAX_NUM_PLAYER - 1;
+    WEAPON_TYPE weapon = WeaponRifle;
+};
+
+constexpr float kMapSize = 513 * 10.0f; // GameMgr::MAP_WIDTH * SCALE_X
+constexpr ULONGLONG kInputIntervalMs = 33; // 내 입력 전송 주기 (~30Hz)
+constexpr ULONGLONG kBotIntervalMs = 100;  // 봇 입력 전송 주기 (10Hz)
+constexpr float kDefaultZoom = 0.18f;      // 픽셀 / 월드 단위
+
+const COLORREF kPlayerColors[MAX_NUM_PLAYER] = {RGB(80, 160, 255), RGB(255, 210, 60), RGB(255, 100, 180),
+                                                RGB(120, 230, 230)};
+
+const wchar_t *WeaponName(WEAPON_TYPE w)
+{
+    switch (w)
+    {
+    case WeaponRifle: return L"Rifle";
+    case WeaponSniper: return L"Sniper";
+    case WeaponShotgun: return L"Shotgun";
+    }
+    return L"?";
+}
+
+const wchar_t *StateName(SessionState s)
+{
+    switch (s)
+    {
+    case SessionState::Disconnected: return L"Disconnected";
+    case SessionState::WaitingLobby: return L"WaitingLobby";
+    case SessionState::Lobby: return L"Lobby";
+    case SessionState::InGame: return L"InGame";
+    case SessionState::Ending: return L"Ending";
+    }
+    return L"?";
+}
+
+// ---------------------------------------------------------------- 전역 상태
+
+Config g_cfg;
+HWND g_hwnd = nullptr;
+std::unique_ptr<GameSession> g_me;
+std::vector<std::unique_ptr<GameSession>> g_bots;
+
+int g_mouseX = 0, g_mouseY = 0;
+bool g_lmb = false;
+float g_zoom = kDefaultZoom;
+
+ULONGLONG g_lastInputMs = 0, g_lastBotMs = 0, g_lastShotMs = 0, g_flashUntilMs = 0;
+ULONGLONG g_statSecMs = 0;
+long long g_statSnapBase = 0;
+int g_snapshotsPerSec = 0;
+
+Vector3 g_aimTarget{};
+int g_aimNpc = -1; // 조준 보정 중인 NPC (-1: 없음)
+
+HFONT g_font = nullptr, g_bigFont = nullptr;
+HPEN g_mePen = nullptr, g_flashPen = nullptr, g_aimPen = nullptr;
+
+// ---------------------------------------------------------------- 유틸
+
+std::wstring ToWide(const char *s, int max_len)
+{
+    int len = 0;
+    while (len < max_len && s[len] != '\0')
+        ++len;
+    if (len == 0)
+        return L"";
+    for (int i = 0; i < len; ++i)
+        if (static_cast<unsigned char>(s[i]) < 0x20)
+            return L"(?)"; // 서버가 빈 슬롯을 초기화하지 않아 쓰레기 값이 올 수 있음
+    int n = MultiByteToWideChar(CP_ACP, 0, s, len, nullptr, 0);
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, len, &out[0], n);
+    return out;
+}
+
+void Text(HDC dc, int x, int y, COLORREF color, const wchar_t *fmt, ...)
+{
+    wchar_t buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vswprintf(buf, 512, fmt, ap);
+    va_end(ap);
+    SetTextColor(dc, color);
+    TextOutW(dc, x, y, buf, static_cast<int>(std::wcslen(buf)));
+}
+
+void Circle(HDC dc, POINT c, int r, COLORREF line, COLORREF fill, bool filled)
+{
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, line);
+    SelectObject(dc, GetStockObject(filled ? DC_BRUSH : NULL_BRUSH));
+    SetDCBrushColor(dc, fill);
+    Ellipse(dc, c.x - r, c.y - r, c.x + r + 1, c.y + r + 1);
+}
+
+void Box(HDC dc, POINT c, int hw, int hh, COLORREF line, COLORREF fill, bool filled)
+{
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, line);
+    SelectObject(dc, GetStockObject(filled ? DC_BRUSH : NULL_BRUSH));
+    SetDCBrushColor(dc, fill);
+    Rectangle(dc, c.x - hw, c.y - hh, c.x + hw + 1, c.y + hh + 1);
+}
+
+void Line(HDC dc, POINT a, POINT b, COLORREF color)
+{
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, color);
+    MoveToEx(dc, a.x, a.y, nullptr);
+    LineTo(dc, b.x, b.y);
+}
+
+void LineWithPen(HDC dc, POINT a, POINT b, HPEN pen)
+{
+    SelectObject(dc, pen);
+    MoveToEx(dc, a.x, a.y, nullptr);
+    LineTo(dc, b.x, b.y);
+}
+
+int Px(float world, float zoom, int min_px)
+{
+    return (std::max)(min_px, static_cast<int>(world * zoom));
+}
+
+// 위에서 내려다본 화면: 월드 X -> 화면 오른쪽, 월드 Z -> 화면 위쪽
+struct View
+{
+    float cx, cz, zoom;
+    int w, h;
+
+    POINT ToScreen(float x, float z) const
+    {
+        POINT p;
+        p.x = static_cast<LONG>(w / 2 + (x - cx) * zoom);
+        p.y = static_cast<LONG>(h / 2 - (z - cz) * zoom);
+        return p;
+    }
+    float ScreenToWorldX(int sx) const { return cx + (sx - w / 2) / zoom; }
+    float ScreenToWorldZ(int sy) const { return cz - (sy - h / 2) / zoom; }
+};
+
+bool MyPlayer(const player_packet **out)
+{
+    if (!g_me || !g_me->HasSnapshot())
+        return false;
+    int idx = g_me->MyIndex();
+    if (idx < 0 || idx >= MAX_NUM_PLAYER)
+        return false;
+    *out = &g_me->Snapshot().players[idx];
+    return true;
+}
+
+View CurrentView()
+{
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    View v{kMapSize / 2, kMapSize / 2, g_zoom, static_cast<int>(rc.right - rc.left),
+           static_cast<int>(rc.bottom - rc.top)};
+    const player_packet *me;
+    if (MyPlayer(&me))
+    {
+        v.cx = me->position.x;
+        v.cz = me->position.z;
+    }
+    return v;
+}
+
+bool NpcAlive(const NPCInfo &n)
+{
+    return n.healthPoints > 0 && n.state != Dead;
+}
+
+// ---------------------------------------------------------------- 연결
+
+void ConnectAll()
+{
+    g_me = std::make_unique<GameSession>("me");
+    g_bots.clear();
+    g_lmb = false;
+
+    if (!g_me->Connect(g_cfg.ip.c_str(), g_cfg.port, g_cfg.name.c_str(), g_cfg.weapon))
+        return;
+
+    for (int i = 0; i < g_cfg.bots; ++i)
+    {
+        char name[MAX_NUM_NAME];
+        std::snprintf(name, sizeof(name), "bot%d", i + 1);
+        auto bot = std::make_unique<GameSession>(name);
+        if (bot->Connect(g_cfg.ip.c_str(), g_cfg.port, name, WeaponRifle))
+            bot->SetReady(true, WeaponRifle); // 봇은 바로 Ready
+        g_bots.push_back(std::move(bot));
+    }
+}
+
+// ---------------------------------------------------------------- 매 프레임 처리
+
+Vector3 ComputeCameraLook(const player_packet &me, const View &v)
+{
+    // 서버는 CurPos + (0,20,0) 에서 cameraLook 방향으로 레이를 쏜다 (GameMgr::FindCollideObject)
+    Vector3 eye{me.position.x, me.position.y + 20.f, me.position.z};
+
+    g_aimNpc = -1;
+    float best = 28.f; // 커서에서 이 픽셀 안에 있는 몬스터를 조준
+    const auto &snap = g_me->Snapshot();
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        if (!NpcAlive(snap.npcs[i]))
+            continue;
+        POINT p = v.ToScreen(snap.npcs[i].position.x, snap.npcs[i].position.z);
+        float d = std::hypot(static_cast<float>(p.x - g_mouseX), static_cast<float>(p.y - g_mouseY));
+        if (d < best)
+        {
+            best = d;
+            g_aimNpc = i;
+        }
+    }
+
+    if (g_aimNpc >= 0)
+        g_aimTarget = snap.npcs[g_aimNpc].position;
+    else
+        g_aimTarget = Vector3{v.ScreenToWorldX(g_mouseX), eye.y, v.ScreenToWorldZ(g_mouseY)};
+
+    Vector3 d{g_aimTarget.x - eye.x, g_aimTarget.y - eye.y, g_aimTarget.z - eye.z};
+    float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len < 1e-3f)
+        return Vector3{0, 0, 1};
+    return Vector3{d.x / len, d.y / len, d.z / len};
+}
+
+void SendMyInput(ULONGLONG now)
+{
+    const player_packet *me = nullptr;
+    bool focused = GetForegroundWindow() == g_hwnd;
+    auto down = [&](int vk) { return focused && (GetAsyncKeyState(vk) & 0x8000) != 0; };
+
+    KeyInput in;
+    in.Key_W = down('W');
+    in.Key_A = down('A');
+    in.Key_S = down('S');
+    in.Key_D = down('D');
+    in.Key_R = down('R');
+    in.Key_E = down('E');
+    in.Key_Q = down('Q');
+    in.Key_B = down('B'); // 서버 치트: 4구역으로 이동
+    in.Key_N = down('N'); // 서버 치트: 3구역으로 이동
+    in.Key_M = down('M'); // 서버 치트: 공격력 500
+
+    const Vector3 look{0, 0, 1}; // WASD = 월드 축 방향
+    Vector3 cam{0, 0, 1};
+    bool shoot = false;
+
+    if (MyPlayer(&me))
+    {
+        cam = ComputeCameraLook(*me, CurrentView());
+
+        // 서버는 연사 속도를 제한하지 않으므로 무기의 attackSpeed(초)만큼 간격을 둔다.
+        ULONGLONG interval = static_cast<ULONGLONG>((std::max)(0.1f, me->status.attackSpeed) * 1000.f);
+        if (g_lmb && focused && now - g_lastShotMs >= interval && me->ammoCount > 0 && !me->isReloading &&
+            me->state != Dead)
+        {
+            shoot = true;
+            g_lastShotMs = now;
+            g_flashUntilMs = now + 80;
+        }
+    }
+
+    g_me->SendInput(in, look, cam, shoot);
+}
+
+void Tick()
+{
+    ULONGLONG now = GetTickCount64();
+
+    if (g_me)
+        g_me->Poll();
+    for (auto &b : g_bots)
+        b->Poll();
+
+    if (g_me && g_me->State() == SessionState::InGame && g_me->MyIndex() >= 0 && now - g_lastInputMs >= kInputIntervalMs)
+    {
+        g_lastInputMs = now;
+        SendMyInput(now);
+    }
+
+    if (now - g_lastBotMs >= kBotIntervalMs)
+    {
+        g_lastBotMs = now;
+        for (auto &b : g_bots)
+            if (b->State() == SessionState::InGame && b->MyIndex() >= 0)
+                b->SendInput(KeyInput{}, Vector3{0, 0, 1}, Vector3{0, 0, 1}, false);
+    }
+
+    if (now - g_statSecMs >= 1000)
+    {
+        long long total = g_me ? g_me->SnapshotsIn() : 0;
+        g_snapshotsPerSec = static_cast<int>(total - g_statSnapBase);
+        g_statSnapBase = total;
+        g_statSecMs = now;
+    }
+}
+
+// ---------------------------------------------------------------- 그리기
+
+void DrawWorld(HDC dc, const View &v)
+{
+    const auto &snap = g_me->Snapshot();
+
+    // 맵 경계와 500 단위 격자
+    for (int i = 0; i <= static_cast<int>(kMapSize); i += 500)
+    {
+        float f = static_cast<float>(i);
+        Line(dc, v.ToScreen(f, 0), v.ToScreen(f, kMapSize), RGB(44, 48, 56));
+        Line(dc, v.ToScreen(0, f), v.ToScreen(kMapSize, f), RGB(44, 48, 56));
+        POINT lx = v.ToScreen(f, 0), lz = v.ToScreen(0, f);
+        Text(dc, lx.x + 2, lx.y + 2, RGB(90, 96, 110), L"x%d", i);
+        Text(dc, lz.x + 2, lz.y - 16, RGB(90, 96, 110), L"z%d", i);
+    }
+    POINT a = v.ToScreen(0, kMapSize), b = v.ToScreen(kMapSize, 0);
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, RGB(110, 116, 130));
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, a.x, a.y, b.x, b.y);
+
+    // 상호작용 오브젝트: 0~5 상자, 6~11 문, 12 레버
+    for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
+    {
+        const auto &o = snap.interactions[i];
+        if (o.position.x == 0 && o.position.z == 0)
+            continue;
+        POINT p = v.ToScreen(o.position.x, o.position.z);
+        const wchar_t *label = L"obj";
+        if (i < NUM_CHEST_OBJECT)
+        {
+            Box(dc, p, Px(35, v.zoom, 4), Px(20, v.zoom, 3), RGB(230, 190, 60), RGB(120, 95, 30), true);
+            label = L"chest";
+        }
+        else if (i < NUM_CHEST_OBJECT + NUM_DOOR_OBJECT)
+        {
+            Box(dc, p, Px(80, v.zoom, 5), Px(12, v.zoom, 2), RGB(190, 140, 90), RGB(100, 70, 40), !o.isInteracting);
+            label = o.isInteracting ? L"door(open)" : L"door";
+        }
+        else if (i < NUM_CHEST_OBJECT + NUM_DOOR_OBJECT + NUM_LEVER_OBJECT)
+        {
+            Box(dc, p, Px(15, v.zoom, 3), Px(15, v.zoom, 3), RGB(90, 220, 255), RGB(30, 90, 110), true);
+            label = L"lever";
+        }
+        else
+            Box(dc, p, 3, 3, RGB(140, 140, 140), RGB(60, 60, 60), true);
+        Text(dc, p.x + 6, p.y + 4, RGB(150, 150, 120), L"%ls%d", label, i);
+    }
+
+    // 골렘 돌 공격 / 원거리 공격
+    for (const auto &s : snap.stones)
+        if (s.isActive)
+        {
+            POINT p = v.ToScreen(s.position.x, s.position.z);
+            Circle(dc, p, Px(50, v.zoom, 4), RGB(200, 160, 120), RGB(110, 80, 50), true);
+        }
+    for (const auto &atk : snap.attacks)
+        if (atk.isActive)
+        {
+            POINT p = v.ToScreen(atk.position.x, atk.position.z);
+            Circle(dc, p, Px(20, v.zoom, 3), RGB(255, 150, 40), RGB(255, 110, 0), true);
+        }
+
+    // 몬스터: 0~8 마그마, 9 골렘, 10~17 오거
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        const auto &n = snap.npcs[i];
+        POINT p = v.ToScreen(n.position.x, n.position.z);
+        COLORREF color;
+        float radius;
+        const wchar_t *kind;
+        if (i < NUM_MAGMA_MONSTERS)
+        {
+            color = RGB(255, 110, 40);
+            radius = 40;
+            kind = L"magma";
+        }
+        else if (i < NUM_MAGMA_MONSTERS + NUM_GOLEM_MONSTER)
+        {
+            color = RGB(170, 120, 255);
+            radius = 120;
+            kind = L"golem";
+        }
+        else
+        {
+            color = RGB(80, 200, 120);
+            radius = 45;
+            kind = L"ogre";
+        }
+        int r = Px(radius, v.zoom, 4);
+        if (!NpcAlive(n))
+        {
+            Circle(dc, p, r, RGB(80, 80, 80), 0, false);
+            continue;
+        }
+        Box(dc, p, r, r, n.isAttack ? RGB(255, 60, 60) : color, color, true);
+        if (i == g_aimNpc)
+            Circle(dc, p, r + 6, RGB(255, 255, 255), 0, false);
+        Text(dc, p.x + r + 3, p.y - 8, color, L"%ls%d %dhp", kind, i, n.healthPoints);
+    }
+
+    // 플레이어
+    const int my = g_me->MyIndex();
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+    {
+        const auto &pl = snap.players[i];
+        POINT p = v.ToScreen(pl.position.x, pl.position.z);
+        int r = Px(30, v.zoom, 6);
+        bool dead = pl.state == Dead || pl.status.healthPoints <= 0;
+        COLORREF c = dead ? RGB(90, 90, 90) : kPlayerColors[i];
+        Circle(dc, p, r, c, c, true);
+        if (i == my)
+        {
+            SelectObject(dc, g_mePen);
+            SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, p.x - r - 3, p.y - r - 3, p.x + r + 4, p.y + r + 4);
+        }
+        // 조준 방향
+        POINT tip = v.ToScreen(pl.position.x + pl.cameraLook.x * 90.f, pl.position.z + pl.cameraLook.z * 90.f);
+        Line(dc, p, tip, c);
+        Text(dc, p.x + r + 4, p.y - 8, c, L"P%d%ls %d/%dhp", i, i == my ? L"(me)" : L"", pl.status.healthPoints,
+             pl.status.maxHealthPoints);
+
+        // 서버가 판정한 명중 지점
+        for (const auto &bl : pl.bullet)
+            if (bl.isInUse)
+            {
+                POINT h = v.ToScreen(bl.position.x, bl.position.z);
+                Line(dc, POINT{h.x - 5, h.y - 5}, POINT{h.x + 6, h.y + 6}, c);
+                Line(dc, POINT{h.x - 5, h.y + 5}, POINT{h.x + 6, h.y - 6}, c);
+            }
+    }
+
+    // 내 조준선 (발사 순간에는 굵게)
+    const player_packet *me;
+    if (MyPlayer(&me))
+    {
+        POINT from = v.ToScreen(me->position.x, me->position.z);
+        POINT to = v.ToScreen(g_aimTarget.x, g_aimTarget.z);
+        LineWithPen(dc, from, to, GetTickCount64() < g_flashUntilMs ? g_flashPen : g_aimPen);
+    }
+}
+
+void DrawHud(HDC dc, const View &v)
+{
+    int y = 8;
+    const COLORREF fg = RGB(220, 224, 232), dim = RGB(140, 146, 160);
+    const std::wstring ip = ToWide(g_cfg.ip.c_str(), 64);
+    Text(dc, 10, y, fg, L"Server %ls:%d   State: %ls   Player index: %d", ip.c_str(), g_cfg.port,
+         StateName(g_me->State()), g_me->MyIndex());
+    y += 18;
+
+    const player_packet *me;
+    if (MyPlayer(&me))
+    {
+        Text(dc, 10, y, fg, L"HP %d/%d   Ammo %d%ls   Weapon %ls   Zone %d   Pos (%.0f, %.0f, %.0f)",
+             me->status.healthPoints, me->status.maxHealthPoints, me->ammoCount,
+             me->isReloading ? L" (reloading)" : L"", WeaponName(g_cfg.weapon), me->zoneNumber, me->position.x,
+             me->position.y, me->position.z);
+        y += 18;
+        int alive = 0;
+        for (const auto &n : g_me->Snapshot().npcs)
+            alive += NpcAlive(n) ? 1 : 0;
+        Text(dc, 10, y, fg, L"Monsters alive %d/%d", alive, MAX_NUM_OBJECT);
+        y += 18;
+    }
+
+    Text(dc, 10, y, dim, L"Snapshots/s %d   In %.1f KB   Out %.1f KB   Inputs %lld   Zoom %.2f", g_snapshotsPerSec,
+         g_me->BytesIn() / 1024.0, g_me->BytesOut() / 1024.0, g_me->InputsSent(), v.zoom);
+    y += 18;
+
+    std::wstring bots = L"Bots:";
+    for (auto &b : g_bots)
+    {
+        bots += L" ";
+        bots += ToWide(b->Tag().c_str(), MAX_NUM_NAME);
+        bots += L"=";
+        bots += StateName(b->State());
+    }
+    Text(dc, 10, y, dim, L"%ls", bots.c_str());
+    y += 24;
+
+    for (const auto &e : g_me->Events())
+    {
+        Text(dc, 10, y, RGB(120, 190, 140), L"%ls", ToWide(e.c_str(), 256).c_str());
+        y += 16;
+    }
+
+    Text(dc, 10, v.h - 22, dim,
+         L"WASD move | Mouse aim, LMB fire | R reload | E interact | Q item | Wheel zoom, Home reset | "
+         L"B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
+}
+
+void DrawLobby(HDC dc, const View &v)
+{
+    int x = v.w / 2 - 260, y = v.h / 2 - 150;
+    SelectObject(dc, g_bigFont);
+    Text(dc, x, y, RGB(230, 230, 240), L"Lobby");
+    SelectObject(dc, g_font);
+    y += 50;
+
+    if (g_me->HasLobby())
+    {
+        const auto &lobby = g_me->Lobby();
+        for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        {
+            std::wstring name = ToWide(lobby.infos[i].name, MAX_NUM_NAME);
+            Text(dc, x, y, kPlayerColors[i], L"slot %d : %-16ls %ls", i, name.empty() ? L"(empty)" : name.c_str(),
+                 lobby.infos[i].isReady ? L"READY" : L"");
+            y += 20;
+        }
+    }
+    else
+    {
+        Text(dc, x, y, RGB(180, 180, 180), L"waiting for the first lobby packet...");
+        y += 20;
+    }
+
+    y += 14;
+    Text(dc, x, y, RGB(230, 230, 240), L"Me: %ls   Weapon: %ls", g_me->Ready() ? L"READY" : L"not ready",
+         WeaponName(g_cfg.weapon));
+    y += 22;
+    Text(dc, x, y, RGB(160, 166, 180), L"SPACE toggle ready   1 Rifle  2 Sniper  3 Shotgun");
+    y += 18;
+    Text(dc, x, y, RGB(160, 166, 180), L"The game starts when 4 players are connected and all are ready.");
+    y += 18;
+    Text(dc, x, y, RGB(160, 166, 180), L"(server note: only the 'isReady' of slot 0 is filled in lobby packets)");
+}
+
+void DrawDisconnected(HDC dc, const View &v)
+{
+    int x = v.w / 2 - 260, y = v.h / 2 - 60;
+    SelectObject(dc, g_bigFont);
+    Text(dc, x, y, RGB(255, 140, 120), L"Not connected");
+    SelectObject(dc, g_font);
+    y += 50;
+    std::wstring err = ToWide(g_me->LastError().c_str(), 256);
+    Text(dc, x, y, RGB(220, 220, 220), L"%ls", err.empty() ? L"connection closed" : err.c_str());
+    y += 22;
+    Text(dc, x, y, RGB(160, 166, 180), L"Press C to connect to %ls:%d with %d bot(s).",
+         ToWide(g_cfg.ip.c_str(), 64).c_str(), g_cfg.port,
+         g_cfg.bots);
+}
+
+void Paint(HDC target)
+{
+    View v = CurrentView();
+    if (!g_me || v.w <= 0 || v.h <= 0)
+        return;
+
+    // 깜빡임 방지용 더블 버퍼
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, v.w, v.h);
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    HGDIOBJ old_font = SelectObject(dc, g_font);
+    SetBkMode(dc, TRANSPARENT);
+
+    RECT rc{0, 0, v.w, v.h};
+    SetDCBrushColor(dc, RGB(24, 26, 30));
+    FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    SessionState st = g_me->State();
+    if ((st == SessionState::InGame || st == SessionState::Ending) && g_me->HasSnapshot())
+        DrawWorld(dc, v);
+    else if (st == SessionState::InGame)
+        Text(dc, v.w / 2 - 120, v.h / 2, RGB(200, 200, 200), L"game started - waiting for snapshot...");
+    else if (st == SessionState::WaitingLobby || st == SessionState::Lobby)
+        DrawLobby(dc, v);
+    else
+        DrawDisconnected(dc, v);
+
+    if (st == SessionState::Ending)
+    {
+        SelectObject(dc, g_bigFont);
+        Text(dc, v.w / 2 - 200, v.h / 2 - 80, RGB(255, 230, 120), L"GAME CLEAR - play time %d s", g_me->PlayTime());
+        SelectObject(dc, g_font);
+    }
+
+    DrawHud(dc, v);
+
+    BitBlt(target, 0, 0, v.w, v.h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_font);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+// ---------------------------------------------------------------- 입력 / 윈도우
+
+void OnKeyDown(WPARAM key)
+{
+    if (!g_me)
+        return;
+    SessionState st = g_me->State();
+    switch (key)
+    {
+    case VK_ESCAPE:
+        DestroyWindow(g_hwnd);
+        break;
+    case 'C':
+        if (st == SessionState::Disconnected || st == SessionState::Ending)
+            ConnectAll();
+        break;
+    case VK_SPACE:
+        if (st == SessionState::Lobby || st == SessionState::WaitingLobby)
+            g_me->SetReady(!g_me->Ready(), g_cfg.weapon);
+        break;
+    case '1':
+    case '2':
+    case '3':
+        if (st == SessionState::Lobby || st == SessionState::WaitingLobby)
+        {
+            g_cfg.weapon = static_cast<WEAPON_TYPE>(key - '1');
+            if (g_me->Ready())
+                g_me->SetReady(true, g_cfg.weapon); // 서버는 Ready 패킷의 weaponType 을 사용
+        }
+        break;
+    case VK_HOME:
+        g_zoom = kDefaultZoom;
+        break;
+    default:
+        break;
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_MOUSEMOVE:
+        g_mouseX = GET_X_LPARAM(lp);
+        g_mouseY = GET_Y_LPARAM(lp);
+        return 0;
+    case WM_LBUTTONDOWN:
+        g_lmb = true;
+        SetCapture(hwnd);
+        return 0;
+    case WM_LBUTTONUP:
+        g_lmb = false;
+        ReleaseCapture();
+        return 0;
+    case WM_KILLFOCUS:
+        g_lmb = false;
+        return 0;
+    case WM_MOUSEWHEEL:
+    {
+        float step = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.15f : 1.f / 1.15f;
+        g_zoom = (std::min)(3.0f, (std::max)(0.03f, g_zoom * step));
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if ((lp & (1 << 30)) == 0) // 키 반복 무시
+            OnKeyDown(wp);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        Paint(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+bool ParseArgs(int argc, char **argv)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string a = argv[i];
+        auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : nullptr; };
+        const char *v = nullptr;
+        if (a == "--ip" && (v = next()))
+            g_cfg.ip = v;
+        else if (a == "--port" && (v = next()))
+            g_cfg.port = std::atoi(v);
+        else if (a == "--name" && (v = next()))
+            g_cfg.name = std::string(v).substr(0, MAX_NUM_NAME - 1);
+        else if (a == "--bots" && (v = next()))
+            g_cfg.bots = (std::max)(0, (std::min)(MAX_NUM_PLAYER - 1, std::atoi(v)));
+        else if (a == "--weapon" && (v = next()))
+        {
+            std::string w = v;
+            g_cfg.weapon = w == "sniper" ? WeaponSniper : w == "shotgun" ? WeaponShotgun : WeaponRifle;
+        }
+        else
+        {
+            std::printf("usage: TestClient2D [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 0-3] "
+                        "[--weapon rifle|sniper|shotgun]\n");
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (!ParseArgs(argc, argv))
+        return 1;
+    if (!net::Startup())
+    {
+        std::printf("WSAStartup failed\n");
+        return 1;
+    }
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_CROSS);
+    wc.lpszClassName = L"BobyTestClient2D";
+    RegisterClassExW(&wc);
+
+    g_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    g_bigFont = CreateFontW(-32, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_mePen = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
+    g_flashPen = CreatePen(PS_SOLID, 3, RGB(255, 240, 120));
+    g_aimPen = CreatePen(PS_DOT, 1, RGB(200, 200, 200));
+
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"BOBY Test Client 2D", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                             CW_USEDEFAULT, 1200, 900, nullptr, nullptr, inst, nullptr);
+    if (!g_hwnd)
+    {
+        std::printf("CreateWindow failed\n");
+        return 1;
+    }
+    ShowWindow(g_hwnd, SW_SHOW);
+
+    ConnectAll();
+
+    bool running = true;
+    while (running)
+    {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!running)
+            break;
+
+        Tick();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        Sleep(5);
+    }
+
+    g_bots.clear();
+    g_me.reset();
+    DeleteObject(g_font);
+    DeleteObject(g_bigFont);
+    DeleteObject(g_mePen);
+    DeleteObject(g_flashPen);
+    DeleteObject(g_aimPen);
+    net::Cleanup();
+    return 0;
+}
