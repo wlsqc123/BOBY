@@ -80,6 +80,8 @@ jobs:
           Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP' "$pkg/server"
           Copy-Item 'Server/NEW_IOCP/mapImage/*.raw' "$pkg/server/mapImage"
           Copy-Built 'TestClient2D.exe' 'build-testclient' "$pkg/testclient"
+          New-Item -ItemType Directory -Force "$pkg/testclient/mapImage" | Out-Null
+          Copy-Item 'Server/NEW_IOCP/mapImage/map1.raw' "$pkg/testclient/mapImage"   # 2D 클라이언트가 지형을 그릴 높이맵
           Copy-Built 'Veles.exe' 'Veles' "$pkg/veles"
           Copy-Item '.github/package/README.txt' $pkg
           Get-ChildItem -Recurse $pkg | ForEach-Object { Write-Output "$($_.FullName.Substring((Resolve-Path package).Path.Length)) $($_.Length)" }

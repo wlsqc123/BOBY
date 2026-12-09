@@ -7,6 +7,7 @@
 |---|---|
 | `Protocol.h` | 패킷 구조체, 패킷 타입 번호, enum, 상수 |
 | `RecvRingBuffer.h` | TCP 수신용 링 버퍼. `int size` 헤더로 패킷 경계를 나눔 (Windows API 의존 없음) |
+| `MapLayout.h` | 맵 배치: 높이맵 크기·스케일, 벽/난간 충돌 박스, 용암 영역. 서버는 충돌에, 2D 클라이언트는 그리기에 사용 |
 | `Tests/RecvRingBufferTest.cpp` | 링 버퍼 단위·퍼즈 테스트 |
 
 ## 사용하는 곳

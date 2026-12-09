@@ -17,6 +17,7 @@
 #include "_pack.h"
 #include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
 #include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
+#include "../../Common/MapLayout.h"      // 서버/클라이언트 공용 맵 배치 (벽, 난간, 용암)
 
 #include <tchar.h>
 

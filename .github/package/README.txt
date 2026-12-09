@@ -4,6 +4,7 @@
 server\TCPServer.exe        게임 서버 (포트 9000). 정적 CRT 라 VS 없이 실행됨
 server\mapImage\*.raw       서버가 읽는 높이맵. exe 와 같은 폴더 구조를 유지할 것
 testclient\TestClient2D.exe 2D 테스트 클라이언트. 정적 CRT 라 VS 없이 실행됨
+testclient\mapImage\map1.raw  2D 클라이언트가 지형(높이맵)을 그릴 때 읽는 파일
 veles\Veles.exe             3D 클라이언트 (Debug)
 
 빠른 실행 (서버 + 2D 클라이언트)

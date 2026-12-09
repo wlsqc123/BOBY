@@ -5,11 +5,12 @@
 class GameMgr
 {
 private:
-    static constexpr int MAP_WIDTH = 513;
-    static constexpr int MAP_HEIGHT = 513;
-    static constexpr float SCALE_X = 10.0f;
-    static constexpr float SCALE_Y = 25.0f;
-    static constexpr float SCALE_Z = 10.0f;
+    // 높이맵 크기와 스케일은 클라이언트와 같은 값을 쓰도록 Common/MapLayout.h 에서 가져온다
+    static constexpr int MAP_WIDTH = map_layout::kHeightMapSize;
+    static constexpr int MAP_HEIGHT = map_layout::kHeightMapSize;
+    static constexpr float SCALE_X = map_layout::kScaleX;
+    static constexpr float SCALE_Y = map_layout::kScaleY;
+    static constexpr float SCALE_Z = map_layout::kScaleZ;
 
     vector<NPC> npc_;
 

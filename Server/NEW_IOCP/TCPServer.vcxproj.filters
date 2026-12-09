@@ -95,6 +95,9 @@
     <ClInclude Include="..\..\Common\RecvRingBuffer.h">
       <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\Common\MapLayout.h">
+      <Filter>소스 파일\헤더 파일</Filter>
+    </ClInclude>
     <ClInclude Include="mapData.h">
       <Filter>Map</Filter>
     </ClInclude>

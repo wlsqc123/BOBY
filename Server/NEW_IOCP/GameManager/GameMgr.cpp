@@ -458,201 +458,21 @@ void GameMgr::InitGame(int id[4])
         ra.activeEnable = false;
         stoneAttacks_.push_back(ra);
     }
-    // WALL
+    // 벽 / 난간 / 용암: 배치는 서버와 클라이언트가 함께 쓰는 Common/MapLayout.h 에 있다.
+    for (const auto &box : map_layout::BuildStructures())
     {
-        constexpr int x_objects = 20;
-        constexpr int y_objects = 3;
-        constexpr int z_objects = 7;
-
-        constexpr float wall_size = 250;
-        float x_pos, y_pos, z_pos;
-        float height = 1000;
-
-        for (int i = 0, x = 0; x < x_objects; x++)
-        {
-            for (int z = 0; z < z_objects; z++)
-            {
-                for (int y = 0; y < y_objects; y++)
-                {
-                    Structure structure;
-                    structure.type = wall;
-
-                    if (z == 0)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = z * wall_size * 3 + 100;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-
-                        x_pos = z * wall_size * 3 + 100;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if (z == z_objects - 1)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 5045.f;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-
-
-                        x_pos = 5045.f;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if ((x != 1 && x != 5 && x != x_objects - 2) || y != 0)
-                    {
-                        x_pos = 1170;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + 55 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if ((x != 15 || y != 0))
-                    {
-                        if (x != 1 && x != 2 || y == 2)
-                        {
-                            x_pos = x * wall_size + 200;
-                            z_pos = 1815;
-                            y_pos = height - 50 + wall_size * (0.5f + y);
-                            structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                            structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                            structure.OOBB = BoundingOrientedBox(structure.center, structure.extend,
-                                                                 XMFLOAT4(0, 0, 0, 1));
-                            structures_.push_back(structure);
-                        }
-                    }
-
-                    if ((x != x_objects - 2 || y == 2))
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 4245.f;
-                        y_pos = height + 40 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-                    if (x != 2 || y != 0)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 1060;
-                        y_pos = height + 50 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-                }
-            }
-        }
+        Structure structure;
+        structure.type = box.fence ? fence : wall;
+        structure.center = XMFLOAT3(box.cx, box.cy, box.cz);
+        structure.extend = XMFLOAT3(box.ex, box.ey, box.ez);
+        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
+        structures_.push_back(structure);
     }
 
-    //중앙방 큰 2층 난간
-    {
-        //2층위 난간
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-        xPos = 2140;
-        yPos = 1050;
-        zPos = 3255;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(80, 400, 990));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
-        //계단 난간
-
-        xPos = 2410;
-        yPos = 1050;
-        zPos = 2300;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(270, 300, 40));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
-    }
-
-    //중앙방 작은 층 난간
-    {
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-
-        xPos = 4255.58;
-        yPos = 1050;
-        zPos = 2805;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 110, 1020));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-    }
-
-    //시작방 난간
-    {
-        //입구에서 출구바라보고 계단왼쪽난간
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-        xPos = 4276.01;
-        yPos = 1050;
-        zPos = 4900.77;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 100, 120));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
-        //입구에서 출구바라보고 계단오른쪽난간
-        xPos = 4276.01;
-        yPos = 1050;
-        zPos = 4365;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 100, 120));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-    }
-
-    //중앙방 출구 후 방 계단난간
-    {
-        Structure st;
-
-        st.type = fence;
-
-        st.center = (XMFLOAT3(3550, 1050, 1564));
-        st.extend = (XMFLOAT3(40, 100, 200));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-    }
-
+    const map_layout::Box lava = map_layout::LavaZone();
     BoundingOrientedBox LAVA;
-    LAVA.Center = {665.265, 1260, 3328.36};
-    LAVA.Extents = {800, 1.f, 800};
+    LAVA.Center = {lava.cx, lava.cy, lava.cz};
+    LAVA.Extents = {lava.ex, lava.ey, lava.ez};
     lavaZones_.emplace_back(LAVA);
 
     ZONE zone;

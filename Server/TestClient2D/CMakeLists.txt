@@ -13,7 +13,7 @@ endif()
 
 if(WIN32)
     # 2D 테스트 클라이언트 (콘솔 창에 로그 출력)
-    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h)
+    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h HeightMap.h)
     target_link_libraries(TestClient2D PRIVATE ws2_32 gdi32 user32)
 else()
     # Linux / macOS: 서버 없이 돌아가는 테스트만 빌드
@@ -30,4 +30,10 @@ else()
     target_include_directories(RecvRingBufferTest PRIVATE ../../Common)
     target_compile_options(RecvRingBufferTest PRIVATE -UNDEBUG)
     add_test(NAME RecvRingBufferTest COMMAND RecvRingBufferTest)
+
+    # 실제 서버 높이맵(map1.raw)으로 지형 좌표 규칙과 벽 분류를 확인
+    add_executable(HeightMapTest Tests/HeightMapTest.cpp)
+    target_include_directories(HeightMapTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(HeightMapTest PRIVATE -UNDEBUG)
+    add_test(NAME HeightMapTest COMMAND HeightMapTest ${CMAKE_CURRENT_SOURCE_DIR}/../NEW_IOCP/mapImage/map1.raw)
 endif()

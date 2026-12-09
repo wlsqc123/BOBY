@@ -822,6 +822,7 @@
         <ClInclude Include="MathUtil\Vector4.h"/>
         <ClInclude Include="..\..\Common\Protocol.h"/>
         <ClInclude Include="..\..\Common\RecvRingBuffer.h"/>
+        <ClInclude Include="..\..\Common\MapLayout.h"/>
         <ClInclude Include="stdafx.h"/>
         <ClInclude Include="_pack.h"/>
     </ItemGroup>
