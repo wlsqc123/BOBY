@@ -13,8 +13,13 @@ endif()
 
 if(WIN32)
     # 2D 테스트 클라이언트 (콘솔 창에 로그 출력)
-    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h HeightMap.h)
+    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h MapView.h)
     target_link_libraries(TestClient2D PRIVATE ws2_32 gdi32 user32)
+
+    # 실제 서버에 봇 4개로 접속해서 맵 로직을 확인하는 스모크 테스트 (CI 에서 TCPServer.exe 와 함께 실행)
+    add_executable(ServerSmokeTest Tests/ServerSmokeTest.cpp)
+    target_include_directories(ServerSmokeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerSmokeTest PRIVATE ws2_32)
 else()
     # Linux / macOS: 서버 없이 돌아가는 테스트만 빌드
     find_package(Threads REQUIRED)
@@ -31,9 +36,16 @@ else()
     target_compile_options(RecvRingBufferTest PRIVATE -UNDEBUG)
     add_test(NAME RecvRingBufferTest COMMAND RecvRingBufferTest)
 
-    # 실제 서버 높이맵(map1.raw)으로 지형 좌표 규칙과 벽 분류를 확인
-    add_executable(HeightMapTest Tests/HeightMapTest.cpp)
-    target_include_directories(HeightMapTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_options(HeightMapTest PRIVATE -UNDEBUG)
-    add_test(NAME HeightMapTest COMMAND HeightMapTest ${CMAKE_CURRENT_SOURCE_DIR}/../NEW_IOCP/mapImage/map1.raw)
+    # 공용 맵 라이브러리 (Common/Map): 옛 서버 벽과 같은지, 이동/충돌/중력/용암, 맵 파일 오류
+    set(BOBY_MAP_FILE ${CMAKE_CURRENT_SOURCE_DIR}/../../Common/Map/boby_map.json)
+    add_executable(MapTests ../../Common/Tests/MapTests.cpp)
+    target_include_directories(MapTests PRIVATE ../../Common)
+    target_compile_options(MapTests PRIVATE -UNDEBUG)
+    add_test(NAME MapTests COMMAND MapTests ${BOBY_MAP_FILE})
+
+    # 2D 화면용 맵: 지형 이미지 좌표와 벽(통로) 분류
+    add_executable(MapViewTest Tests/MapViewTest.cpp)
+    target_include_directories(MapViewTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(MapViewTest PRIVATE -UNDEBUG)
+    add_test(NAME MapViewTest COMMAND MapViewTest ${BOBY_MAP_FILE})
 endif()

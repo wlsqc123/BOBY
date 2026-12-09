@@ -196,6 +196,12 @@
       <Filter>Object</Filter>
     </ClInclude>
     <ClInclude Include="..\Common\Protocol.h" />
+    <ClInclude Include="SharedMap.h" />
+    <ClInclude Include="..\Common\Map\Json.h" />
+    <ClInclude Include="..\Common\Map\MapData.h" />
+    <ClInclude Include="..\Common\Map\HeightField.h" />
+    <ClInclude Include="..\Common\Map\Physics.h" />
+    <ClInclude Include="..\Common\Map\World.h" />
     <ClInclude Include="SceneEnding.h">
       <Filter>Scene</Filter>
     </ClInclude>

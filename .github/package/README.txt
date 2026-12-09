@@ -2,9 +2,8 @@
 =================================================================
 
 server\TCPServer.exe        게임 서버 (포트 9000). 정적 CRT 라 VS 없이 실행됨
-server\mapImage\*.raw       서버가 읽는 높이맵. exe 와 같은 폴더 구조를 유지할 것
+Map\boby_map.json, map1.raw  서버와 2D 클라이언트가 같이 읽는 맵 (exe 기준 ..\Map\). 폴더 구조를 유지할 것
 testclient\TestClient2D.exe 2D 테스트 클라이언트. 정적 CRT 라 VS 없이 실행됨
-testclient\mapImage\map1.raw  2D 클라이언트가 지형(높이맵)을 그릴 때 읽는 파일
 veles\Veles.exe             3D 클라이언트 (Debug)
 
 빠른 실행 (서버 + 2D 클라이언트)
@@ -29,5 +28,6 @@ Veles 는 에셋(Models, Image, 셰이더, 약 1GB)과 assimp/fmod DLL 이 필�
 1. 로컬 저장소의 Veles\Output 폴더에 veles\Veles.exe 를 복사
    (Output 에 Image, Models, *.hlsl, assimp-vc142-mtd.dll, fmod64.dll 이 있음)
 2. Veles\Output\Veles.exe 실행
+   - Veles 는 저장소의 Common\Map\boby_map.json 을 찾아 읽습니다. 로컬 저장소를 이 빌드와 같은 커밋으로 받아 두세요.
 - Debug 빌드이고 assimp 디버그 DLL 을 쓰므로 Visual Studio(C++ 데스크톱 개발)가 설치된 PC 에서만 실행됩니다.
 - 3D 클라이언트 1개 + 2D 클라이언트 봇으로 4명을 채우려면: TestClient2D.exe --bots 2 (2D 클라이언트 자신 포함 3명)

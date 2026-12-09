@@ -14,7 +14,7 @@
 | `TestClient2D.cpp` | Win32 GDI 창, 입력, 그리기 (Windows 전용) |
 | `GameSession.h` | 서버 연결 1개: 논블로킹 소켓, 패킷 처리, 상태 (Windows / Linux 공용) |
 | `ProtocolShim.h` | `Common/Protocol.h`를 include 하기 위한 `Vector3` 정의 (float 3개) |
-| `HeightMap.h` | 서버와 같은 높이맵(`map1.raw`)을 읽어 지형 이미지를 만들고, 벽이 플레이어를 막는지 판정 (Windows / Linux 공용) |
+| `MapView.h` | 서버와 같은 맵 파일(`Common/Map/boby_map.json`)을 같은 로더로 읽어 지형 이미지와 위에서 본 벽을 만들고, 벽이 플레이어를 막는지 판정 (Windows / Linux 공용) |
 | `Tests/GameSessionTest.cpp` | mock 서버로 로비 → 게임 → 엔딩 흐름을 검증하는 테스트 (Linux) |
 
 ## 빌드 (Windows)
@@ -45,7 +45,7 @@ TestClient2D.exe --ip 192.168.0.10 --name me --bots 3 --weapon shotgun
 | `--name` | `tester` | 내 닉네임 (최대 15자) |
 | `--bots` | `3` | 함께 접속할 봇 수 (0~3). 실제 3D 클라이언트와 섞어 테스트하려면 줄이세요 |
 | `--weapon` | `rifle` | `rifle` / `sniper` / `shotgun` |
-| `--map` | 자동 | 높이맵 경로. 생략하면 exe 옆 `mapImage/map1.raw` → `../server/mapImage/` → 상위 폴더의 `Server/NEW_IOCP/mapImage/` 순서로 찾음 |
+| `--map` | 자동 | 맵 파일(`boby_map.json`) 경로. 생략하면 서버와 같은 규칙으로 찾음 (exe 옆 `Map/`, 배포 묶음의 `../Map/`, 상위 폴더의 `Common/Map/`) |
 
 콘솔 창에 접속, 로비, 게임 시작, 에러 같은 이벤트 로그가 출력됩니다.
 
@@ -68,7 +68,7 @@ TestClient2D.exe --ip 192.168.0.10 --name me --bots 3 --weapon shotgun
 ## 화면
 
 - 배경: 서버와 같은 높이맵. 낮은 곳은 어두운 청회색, 높은 곳은 밝은 황토색이고, 높이 차가 큰 곳(절벽, 방 경계)은 어둡게 강조
-- 벽: `Common/MapLayout.h`의 서버 충돌 박스 그대로
+- 벽: 맵 파일(`Common/Map/boby_map.json`)의 벽 줄과 통로 그대로
   - 회색 채움: 플레이어를 막는 벽
   - 흐린 윤곽: 위층에만 있는 벽. 아래가 통로라서 지나갈 수 있음 (서버 벽은 3층이고 통로는 맨 아래층에만 뚫려 있음)
   - 하늘색 윤곽: 난간 (총알은 통과)
@@ -107,6 +107,8 @@ TestClient2D.exe --ip 192.168.0.10 --name me --bots 3 --weapon shotgun
 cmake -S Server/TestClient2D -B build && cmake --build build && (cd build && ctest --output-on-failure)
 ```
 
-- `HeightMapTest`: 실제 `map1.raw`로 높이 조회가 서버의 좌표 규칙과 같은지, 그리는 위치와 같은 칸을 가리키는지, 통로(x=1170 벽의 z=450/1450/4700)가 "지나갈 수 있음"으로 나오는지
+- `MapTests`: 공용 맵 라이브러리 (`Common/README.md` 참고)
+- `MapViewTest`: 그리는 지형 칸과 높이 조회가 같은 칸인지, 통로(x=1170 벽의 z=450/1450/4700)가 "지나갈 수 있음"으로 나오는지
+- `ServerSmokeTest` (Windows CI): 실제 서버에 봇 4개로 접속해 시작 위치, 오브젝트 배치, 닫힌 문에 막힘, 문 열고 통과, 벽 따라 미끄러짐, 지형 높이를 확인
 - `GameSessionTest`: 4명 접속 → 로비 → Ready → 인덱스 배정 → 이동(W 20번 = z+100) → 사격 → 엔딩, 비정상 크기 헤더 시 연결 종료, 알 수 없는 타입 무시
 - `RecvRingBufferTest`: 공용 링 버퍼 단위 테스트 (`Common/Tests`)

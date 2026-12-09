@@ -17,7 +17,7 @@
 #include "_pack.h"
 #include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
 #include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
-#include "../../Common/MapLayout.h"      // 서버/클라이언트 공용 맵 배치 (벽, 난간, 용암)
+#include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
 
 #include <tchar.h>
 
@@ -144,6 +144,11 @@ struct Player
     std::chrono::system_clock::time_point timeDead;
     std::chrono::system_clock::time_point timeReload;
 
+    // 맵 물리 (GameMgr::ProcessPacket)
+    std::chrono::system_clock::time_point lastMoveTime{}; // 지난 입력 패킷 시각 (중력, 용암 피해의 시간 간격)
+    float fallSpeed = 0.f;                                 // 초당 낙하 속도
+    float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
+
     BoundingOrientedBox OOBB;
 };
 
@@ -174,6 +179,8 @@ struct NPC
 
     std::chrono::system_clock::time_point time_last_attack;
     std::chrono::system_clock::time_point time_death;
+
+    float fallSpeed = 0.f; // 초당 낙하 속도
 
     BoundingOrientedBox OOBB;
 };

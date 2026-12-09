@@ -1,35 +1,72 @@
-# Common: 서버·클라이언트 공용 코드
+# Common: 서버·클라이언트 공용 코드와 데이터
 
-패킷 형식과 패킷 수신 처리를 한 곳에 둡니다. **복사하지 말고 상대 경로로 include 하세요.**
-이 폴더의 파일을 고치면 서버와 모든 클라이언트에 같이 반영됩니다.
+패킷 형식, 패킷 수신 처리, 맵 데이터를 한 곳에 둡니다. **복사하지 말고 상대 경로로 include 하세요.**
+이 폴더를 고치면 서버와 모든 클라이언트에 같이 반영됩니다.
 
 | 파일 | 내용 |
 |---|---|
 | `Protocol.h` | 패킷 구조체, 패킷 타입 번호, enum, 상수 |
-| `RecvRingBuffer.h` | TCP 수신용 링 버퍼. `int size` 헤더로 패킷 경계를 나눔 (Windows API 의존 없음) |
-| `MapLayout.h` | 맵 배치: 높이맵 크기·스케일, 벽/난간 충돌 박스, 용암 영역. 서버는 충돌에, 2D 클라이언트는 그리기에 사용 |
-| `Tests/RecvRingBufferTest.cpp` | 링 버퍼 단위·퍼즈 테스트 |
+| `RecvRingBuffer.h` | TCP 수신용 링 버퍼. `int size` 헤더로 패킷 경계를 나눔 |
+| `Map/boby_map.json` | **맵 데이터**: 벽, 난간, 용암, 상자/문/레버, 구역, 몬스터·플레이어 시작 위치, 물리 값 |
+| `Map/map1.raw` | 높이맵 (8비트, 513×513) |
+| `Map/World.h` | 맵 파일 + 높이맵을 한 번에 로드 (`mapdata::World`), 맵 파일 찾기 |
+| `Map/MapData.h` | 맵 데이터 구조와 JSON 로더 (잘못된 값은 `map.monsters[3].zone: no such zone` 처럼 위치를 알려 줌) |
+| `Map/HeightField.h` | 높이 조회 (서버의 기존 보간과 같음), 지형 레이캐스트 |
+| `Map/Physics.h` | 벽을 따라 미끄러지는 이동, 시간 기반 중력, 광선-박스 판정 |
+| `Map/Json.h` | 최소 JSON 파서 (외부 의존성 없음) |
+| `Tests/` | 링 버퍼, 맵 라이브러리 테스트 |
+
+`Map/` 의 코드는 C++14, 헤더 전용이고 Windows 헤더에 의존하지 않습니다 (`windows.h` 의 `min`/`max` 매크로가 있어도 컴파일됨).
 
 ## 사용하는 곳
 
-| 프로젝트 | include 위치 | `Vector3` 제공 |
+| 프로젝트 | 패킷 | 맵 |
 |---|---|---|
-| 서버 `Server/NEW_IOCP` | `stdafx.h` → `../../Common/Protocol.h`, `../../Common/RecvRingBuffer.h` | `MathUtil/Vector3.h` |
-| 3D 클라이언트 `Veles` | `ServerMgr.h` → `../Common/Protocol.h` | `Vector3.h` |
-| 3D 클라이언트 사본 `Veles/source` | `ServerMgr.h` → `../../Common/Protocol.h` | `Vector3.h` |
-| 2D 테스트 클라이언트 `Server/TestClient2D` | `ProtocolShim.h`, `GameSession.h` | `ProtocolShim.h` (float 3개 구조체) |
+| 서버 `Server/NEW_IOCP` | `stdafx.h` | `GameMgr`: 충돌, 중력, 용암, 문/구역 진행, 시작 위치, 오브젝트 배치 |
+| 3D 클라이언트 `Veles` | `ServerMgr.h` | `SharedMap.h` → 벽 그리기(`Shader.cpp`), 지형·용암·구역(`SceneGame.cpp`) |
+| 2D 테스트 클라이언트 `Server/TestClient2D` | `ProtocolShim.h` | `MapView.h`: 지형 이미지, 벽, 용암 그리기 |
 
-## 규칙
+`Veles/source` 는 `Veles` 의 오래된 사본이라 갱신하지 않았습니다 (원래부터 빌드되지 않음).
 
-- `Protocol.h`를 include 하기 전에 `Vector3`를 선언해야 합니다. 크기는 반드시 12바이트(float 3개)여야 하고, `static_assert`로 검사합니다.
-- 모든 패킷은 `int size`, `int type`으로 시작합니다. 수신 측은 `size`로 패킷 경계를 나눕니다.
-- 모든 패킷은 `MAX_BUFFER`(4096) 이하여야 합니다. 서버의 송수신 버퍼 크기이며, 역시 `static_assert`로 검사합니다.
-- 구조체의 필드 이름을 바꾸면 서버, Veles, TestClient2D를 **함께** 고쳐야 합니다. 예전에 서버 쪽 이름만 바꿔서 Veles가 컴파일되지 않던 적이 있습니다.
+## 맵 파일 (`Map/boby_map.json`)
+
+좌표는 월드 단위입니다. x 는 동쪽, z 는 북쪽, y 는 위쪽입니다.
+
+| 항목 | 내용 |
+|---|---|
+| `heightMap` | 높이맵 파일(맵 파일 기준 상대 경로), 크기, 스케일 |
+| `physics` | 플레이어/몬스터가 지형 위 얼마에 서는지, 플레이어 충돌 박스, 중력, 최대 낙하 속도 |
+| `wallTiles` | 벽 타일 크기, 두께, 맨 아래 높이, 층 수 |
+| `walls` | 벽 줄: 방향(`x`/`z`), 위치, 첫 타일, 타일 수, 높이 보정, **`openings`(통로: 아래에서부터 비울 층 수)** |
+| `fences` | 난간 박스 (플레이어·몬스터는 막고 총알은 통과) |
+| `lava` | 피해 영역, 용암 표면 높이, 초당 피해, 3D 클라이언트의 용암 표면 위치·크기 |
+| `objectSizes` | 상자/문/레버 충돌 박스 크기 |
+| `zones` | 구역 (순서대로 0, 1, 2, ...) |
+| `players` | 시작 위치 4개, 처음 바라보는 곳 |
+| `monsters` | 패킷 순서대로 종류, 위치, 바라보는 곳, 구역, `active` |
+| `objects` | 패킷 슬롯 순서대로 상자/문/레버. 문은 `unlockZone`(이 구역 몬스터를 다 잡아야 열림), `requiresLever` |
+| `debugWarps` | 디버그 키 B/N 순간이동 위치와 구역 |
+| `stoneRain` | 보스 구역의 낙석 범위와 간격 |
+
+### 규칙
+- 몬스터 수와 종류 순서(마그마 9, 골렘 1, 오거 8), 오브젝트 수와 종류 순서(상자 6, 문 6, 레버 1, 빈 슬롯 1)는 패킷과 클라이언트의 약속입니다. 서버가 시작할 때 검사하고, 어긋나면 이유를 출력하고 종료합니다.
+- 맵 파일을 찾는 순서: 실행 파일 옆 `Map/`, 그 위 폴더의 `Map/`, 상위 폴더들의 `Common/Map/`, 그리고 현재 작업 폴더 기준 같은 경로.
+
+## 맵 동작 (서버)
+
+- **이동과 충돌**: 입력 한 번에 `speed` 만큼 움직이고, 벽·난간·닫힌 문·상자·레버에 막히면 그 방향만 막고 **벽을 따라 미끄러집니다**. 몸 높이와 겹치는 박스만 막으므로 위층 벽 아래 통로는 지나갑니다.
+- **중력**: 시간 기반 (`gravity`, `maxFallSpeed`). 입력을 보내는 속도와 상관없이 같은 속도로 떨어지고, 오르막과 계단은 바로 올라섭니다.
+- **용암**: 용암 영역 안에서 지형이 용암 표면보다 낮은 곳(웅덩이)에 서면 초당 피해를 받습니다.
+- **문과 구역**: 문은 `unlockZone` 구역의 몬스터가 모두 죽고 (`requiresLever` 면 레버도 당긴 뒤) 열리고, 열리면 다음 구역으로 진행합니다.
+- **총알**: 몬스터, 상자/문, 벽, **지형**에 맞습니다 (난간은 통과). 몬스터 투사체와 낙석도 벽과 지형에 닿으면 사라집니다.
 
 ## 테스트 (Linux / macOS)
 
 ```sh
-g++ -std=c++17 -fsanitize=address,undefined -ICommon Common/Tests/RecvRingBufferTest.cpp -o ring_test && ./ring_test
+cmake -S Server/TestClient2D -B build && cmake --build build && (cd build && ctest --output-on-failure)
 ```
 
-`Server/TestClient2D`의 CMake(`ctest`)에도 포함돼 있습니다.
+- `MapTests`: 맵 파일의 벽이 예전 서버 코드의 벽과 정확히 같은지(타일 469개), 합친 충돌 박스의 부피, 높이 조회가 예전 서버와 같은지, 이동·미끄러짐·통로·문·중력·용암, 맵 파일 오류 메시지
+- `RecvRingBufferTest`: 링 버퍼 단위·퍼즈 테스트
+
+CI(`.github/workflows/build.yml`)는 Windows 에서 서버·Veles·2D 클라이언트를 MSVC 로 빌드하고, **실제 서버를 띄워 봇 4개로 게임을 진행하는 스모크 테스트**(`Server/TestClient2D/Tests/ServerSmokeTest.cpp`)를 돌립니다.

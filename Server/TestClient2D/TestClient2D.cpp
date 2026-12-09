@@ -8,7 +8,7 @@
 // 사용법: TestClient2D.exe [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 3] [--weapon rifle|sniper|shotgun]
 
 #include "GameSession.h"
-#include "HeightMap.h"
+#include "MapView.h"
 
 #include <windowsx.h>
 
@@ -32,10 +32,9 @@ struct Config
     std::string name = "tester";
     int bots = MAX_NUM_PLAYER - 1;
     WEAPON_TYPE weapon = WeaponRifle;
-    std::string map_path; // 비어 있으면 자동으로 찾음
+    std::string map_path; // 맵 파일(boby_map.json) 경로. 비어 있으면 자동으로 찾음
 };
 
-constexpr float kMapSize = map_layout::kHeightMapSize * map_layout::kScaleX; // 월드 크기 (Common/MapLayout.h)
 constexpr ULONGLONG kInputIntervalMs = 33; // 내 입력 전송 주기 (~30Hz)
 constexpr ULONGLONG kBotIntervalMs = 100;  // 봇 입력 전송 주기 (10Hz)
 constexpr float kDefaultZoom = 0.18f;      // 픽셀 / 월드 단위
@@ -89,14 +88,19 @@ int g_aimNpc = -1; // 조준 보정 중인 NPC (-1: 없음)
 HFONT g_font = nullptr, g_bigFont = nullptr;
 HPEN g_mePen = nullptr, g_flashPen = nullptr, g_aimPen = nullptr;
 
-// 지형: 서버와 같은 높이맵 이미지 + 공용 맵 배치(Common/MapLayout.h)의 벽, 난간, 용암
-HeightMap g_heightMap;
+// 맵: 서버와 같은 Common/Map/boby_map.json (지형 이미지, 벽, 난간, 용암)
+MapView g_map;
+std::string g_mapError;
 HDC g_mapDC = nullptr;
 HBITMAP g_mapBitmap = nullptr;
 HGDIOBJ g_mapOldBitmap = nullptr;
-// 벽 / 난간 (HeightMap.h 의 BuildWallDraws 참고)
-std::vector<WallDraw> g_walls;
 HBRUSH g_lavaBrush = nullptr;
+
+// 월드 크기 (맵을 못 읽었으면 기본 맵 크기)
+float MapSize()
+{
+    return g_map.Loaded() ? g_map.WorldWidth() : 5130.f;
+}
 
 // ---------------------------------------------------------------- 유틸
 
@@ -197,7 +201,7 @@ View CurrentView()
 {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
-    View v{kMapSize / 2, kMapSize / 2, g_zoom, static_cast<int>(rc.right - rc.left),
+    View v{MapSize() / 2, MapSize() / 2, g_zoom, static_cast<int>(rc.right - rc.left),
            static_cast<int>(rc.bottom - rc.top)};
     const player_packet *me;
     if (MyPlayer(&me))
@@ -224,116 +228,97 @@ std::string ExeDirectory()
     return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
 }
 
-// --map 옵션 -> exe 옆 mapImage -> 배포 묶음의 ../server/mapImage -> 상위 폴더의 Server/NEW_IOCP/mapImage
-std::vector<std::string> HeightMapCandidates()
+// --map 옵션이 있으면 그 파일, 없으면 서버와 같은 규칙으로 찾는다
+// (exe 옆 Map/, 배포 묶음의 ../Map/, 상위 폴더의 Common/Map/)
+std::vector<std::string> MapCandidates()
 {
-    std::vector<std::string> out;
     if (!g_cfg.map_path.empty())
-    {
-        out.push_back(g_cfg.map_path);
-        return out;
-    }
-    const std::string file = map_layout::kHeightMapFile; // "mapImage/map1.raw"
-    std::string dir = ExeDirectory();
-    out.push_back(dir + "/" + file);
-    out.push_back(dir + "/../server/" + file);
-    out.push_back(file); // 현재 작업 폴더
-    std::string up = dir;
-    for (int i = 0; i < 6; ++i)
-    {
-        up += "/..";
-        out.push_back(up + "/Server/NEW_IOCP/" + file);
-        out.push_back(up + "/NEW_IOCP/" + file);
-    }
-    return out;
+        return std::vector<std::string>{g_cfg.map_path};
+    return mapdata::World::CandidatePaths(ExeDirectory());
 }
 
 void LoadTerrain()
 {
-    for (const auto &path : HeightMapCandidates())
-        if (g_heightMap.Load(path))
-            break;
-    if (g_heightMap.Loaded())
-        std::printf("[map] height map: %s\n", g_heightMap.Path().c_str());
-    else
-        std::printf("[map] height map not found - pass --map <path to map1.raw>\n");
-
-    if (g_heightMap.Loaded())
+    if (!g_map.Load(MapCandidates(), g_mapError))
     {
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-        bi.bmiHeader.biWidth = HeightMap::kSize;
-        bi.bmiHeader.biHeight = -HeightMap::kSize; // 위에서 아래 순서
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        void *bits = nullptr;
-        g_mapBitmap = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (g_mapBitmap && bits)
-        {
-            const auto &px = g_heightMap.Pixels();
-            std::memcpy(bits, px.data(), px.size() * sizeof(px[0]));
-            g_mapDC = CreateCompatibleDC(nullptr);
-            g_mapOldBitmap = SelectObject(g_mapDC, g_mapBitmap);
-        }
+        std::printf("[map] %s\n", g_mapError.c_str());
+        return;
+    }
+    std::printf("[map] %s\n", g_map.Path().c_str());
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = g_map.Size();
+    bi.bmiHeader.biHeight = -g_map.Size(); // 위에서 아래 순서
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    g_mapBitmap = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (g_mapBitmap && bits)
+    {
+        const auto &px = g_map.Pixels();
+        std::memcpy(bits, px.data(), px.size() * sizeof(px[0]));
+        g_mapDC = CreateCompatibleDC(nullptr);
+        g_mapOldBitmap = SelectObject(g_mapDC, g_mapBitmap);
     }
 
-    g_walls = BuildWallDraws(g_heightMap);
     size_t blocking = 0;
-    for (const auto &w : g_walls)
+    for (const auto &w : g_map.Walls())
         blocking += w.blocks ? 1 : 0;
-    std::printf("[map] %zu walls/fences (%zu block players) from %zu boxes\n", g_walls.size(), blocking,
-                map_layout::BuildStructures().size());
+    std::printf("[map] %zu walls/fences drawn, %zu block players\n", g_map.Walls().size(), blocking);
 }
 
 void DrawTerrain(HDC dc, const View &v)
 {
+    if (!g_map.Loaded())
+        return;
     if (g_mapDC)
     {
-        // 화면에 보이는 영역만 잘라서 늘려 그린다 (높이맵 1칸 = 월드 10)
-        float c0 = HeightMap::WorldXToColumn(v.ScreenToWorldX(0));
-        float c1 = HeightMap::WorldXToColumn(v.ScreenToWorldX(v.w));
-        float r0 = HeightMap::WorldZToRow(v.ScreenToWorldZ(0));
-        float r1 = HeightMap::WorldZToRow(v.ScreenToWorldZ(v.h));
+        // 화면에 보이는 영역만 잘라서 늘려 그린다 (높이맵 1칸 = 월드 scale)
+        float c0 = g_map.WorldXToColumn(v.ScreenToWorldX(0));
+        float c1 = g_map.WorldXToColumn(v.ScreenToWorldX(v.w));
+        float r0 = g_map.WorldZToRow(v.ScreenToWorldZ(0));
+        float r1 = g_map.WorldZToRow(v.ScreenToWorldZ(v.h));
         int col0 = (std::max)(0, static_cast<int>(std::floor(c0)));
-        int col1 = (std::min)(HeightMap::kSize, static_cast<int>(std::ceil(c1)));
+        int col1 = (std::min)(g_map.Size(), static_cast<int>(std::ceil(c1)));
         int row0 = (std::max)(0, static_cast<int>(std::floor(r0)));
-        int row1 = (std::min)(HeightMap::kSize, static_cast<int>(std::ceil(r1)));
+        int row1 = (std::min)(g_map.Size(), static_cast<int>(std::ceil(r1)));
         if (col1 > col0 && row1 > row0)
         {
-            POINT tl = v.ToScreen(HeightMap::ColumnLeftX(static_cast<float>(col0)),
-                                  HeightMap::RowTopZ(static_cast<float>(row0)));
-            POINT br = v.ToScreen(HeightMap::ColumnLeftX(static_cast<float>(col1)),
-                                  HeightMap::RowTopZ(static_cast<float>(row1)));
+            POINT tl = v.ToScreen(g_map.ColumnLeftX(static_cast<float>(col0)), g_map.RowTopZ(static_cast<float>(row0)));
+            POINT br = v.ToScreen(g_map.ColumnLeftX(static_cast<float>(col1)), g_map.RowTopZ(static_cast<float>(row1)));
             SetStretchBltMode(dc, COLORONCOLOR);
             StretchBlt(dc, tl.x, tl.y, br.x - tl.x, br.y - tl.y, g_mapDC, col0, row0, col1 - col0, row1 - row0,
                        SRCCOPY);
         }
     }
 
-    // 용암 (들어가면 피해)
-    const map_layout::Box lava = map_layout::LavaZone();
-    POINT la = v.ToScreen(lava.cx - lava.ex, lava.cz + lava.ez), lb = v.ToScreen(lava.cx + lava.ex, lava.cz - lava.ez);
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(dc, RGB(255, 120, 30));
-    SelectObject(dc, g_lavaBrush);
-    SetBkMode(dc, TRANSPARENT);
-    Rectangle(dc, la.x, la.y, lb.x, lb.y);
-    Text(dc, la.x + 4, la.y + 4, RGB(255, 150, 60), L"lava");
+    // 용암 (영역 안에서 지형이 용암 표면보다 낮은 곳에 서면 피해)
+    for (const auto &lava : g_map.World().data.lava)
+    {
+        POINT la = v.ToScreen(lava.min.x, lava.max.z), lb = v.ToScreen(lava.max.x, lava.min.z);
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, RGB(255, 120, 30));
+        SelectObject(dc, g_lavaBrush);
+        SetBkMode(dc, TRANSPARENT);
+        Rectangle(dc, la.x, la.y, lb.x, lb.y);
+        Text(dc, la.x + 4, la.y + 4, RGB(255, 150, 60), L"lava %.0f/s", lava.damagePerSecond);
+    }
 
     // 막는 벽(회색 채움), 위층에만 있는 벽(흐린 윤곽 = 아래는 통로), 난간(하늘색, 총알은 통과)
-    for (const auto &w : g_walls)
+    for (const auto &w : g_map.Walls())
     {
         const auto &bx = w.box;
-        POINT a = v.ToScreen(bx.cx - bx.ex, bx.cz + bx.ez), b = v.ToScreen(bx.cx + bx.ex, bx.cz - bx.ez);
+        POINT a = v.ToScreen(bx.min.x, bx.max.z), b = v.ToScreen(bx.max.x, bx.min.z);
         if (b.x - a.x < 2)
             b.x = a.x + 2;
         if (b.y - a.y < 2)
             b.y = a.y + 2;
-        COLORREF line = bx.fence ? RGB(90, 220, 255) : w.blocks ? RGB(215, 218, 226) : RGB(105, 110, 122);
+        COLORREF line = w.fence ? RGB(90, 220, 255) : w.blocks ? RGB(215, 218, 226) : RGB(105, 110, 122);
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCPenColor(dc, line);
-        SelectObject(dc, GetStockObject(!bx.fence && w.blocks ? DC_BRUSH : NULL_BRUSH));
+        SelectObject(dc, GetStockObject(!w.fence && w.blocks ? DC_BRUSH : NULL_BRUSH));
         SetDCBrushColor(dc, RGB(170, 174, 184));
         Rectangle(dc, a.x, a.y, b.x, b.y);
     }
@@ -477,16 +462,16 @@ void DrawWorld(HDC dc, const View &v)
     DrawTerrain(dc, v);
 
     // 맵 경계와 500 단위 격자
-    for (int i = 0; i <= static_cast<int>(kMapSize); i += 500)
+    for (int i = 0; i <= static_cast<int>(MapSize()); i += 500)
     {
         float f = static_cast<float>(i);
-        Line(dc, v.ToScreen(f, 0), v.ToScreen(f, kMapSize), RGB(70, 76, 90));
-        Line(dc, v.ToScreen(0, f), v.ToScreen(kMapSize, f), RGB(70, 76, 90));
+        Line(dc, v.ToScreen(f, 0), v.ToScreen(f, MapSize()), RGB(70, 76, 90));
+        Line(dc, v.ToScreen(0, f), v.ToScreen(MapSize(), f), RGB(70, 76, 90));
         POINT lx = v.ToScreen(f, 0), lz = v.ToScreen(0, f);
         Text(dc, lx.x + 2, lx.y + 2, RGB(90, 96, 110), L"x%d", i);
         Text(dc, lz.x + 2, lz.y - 16, RGB(90, 96, 110), L"z%d", i);
     }
-    POINT a = v.ToScreen(0, kMapSize), b = v.ToScreen(kMapSize, 0);
+    POINT a = v.ToScreen(0, MapSize()), b = v.ToScreen(MapSize(), 0);
     SelectObject(dc, GetStockObject(DC_PEN));
     SetDCPenColor(dc, RGB(110, 116, 130));
     SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -645,12 +630,12 @@ void DrawHud(HDC dc, const View &v)
     // 커서 위치의 월드 좌표와 지형 높이 (서버는 플레이어 y = 지형 높이 + 100 으로 붙임)
     const float cx = v.ScreenToWorldX(g_mouseX), cz = v.ScreenToWorldZ(g_mouseY);
     float ground = 0;
-    if (g_heightMap.Loaded() && g_heightMap.HeightAt(cx, cz, &ground))
+    if (g_map.Loaded() && g_map.HeightAt(cx, cz, &ground))
         Text(dc, 10, y, dim, L"Cursor (%.0f, %.0f)  ground %.0f", cx, cz, ground);
-    else if (g_heightMap.Loaded())
+    else if (g_map.Loaded())
         Text(dc, 10, y, dim, L"Cursor (%.0f, %.0f)  outside map", cx, cz);
     else
-        Text(dc, 10, y, RGB(255, 160, 120), L"Height map not found - run with --map <path to map1.raw>");
+        Text(dc, 10, y, RGB(255, 160, 120), L"Map not loaded - run with --map <path to boby_map.json> (see console)");
     y += 18;
 
     std::wstring bots = L"Bots:";
@@ -879,7 +864,7 @@ bool ParseArgs(int argc, char **argv)
         else
         {
             std::printf("usage: TestClient2D [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 0-3] "
-                        "[--weapon rifle|sniper|shotgun] [--map path/to/map1.raw]\n");
+                        "[--weapon rifle|sniper|shotgun] [--map path/to/boby_map.json]\n");
             return false;
         }
     }

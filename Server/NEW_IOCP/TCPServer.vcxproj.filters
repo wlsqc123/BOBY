@@ -51,9 +51,6 @@
     <ClCompile Include="stdafx.cpp">
       <Filter>stdafx</Filter>
     </ClCompile>
-    <ClCompile Include="mapData.cpp">
-      <Filter>Map</Filter>
-    </ClCompile>
     <ClCompile Include="GameMgr.cpp">
       <Filter>소스 파일</Filter>
     </ClCompile>
@@ -95,11 +92,20 @@
     <ClInclude Include="..\..\Common\RecvRingBuffer.h">
       <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
-    <ClInclude Include="..\..\Common\MapLayout.h">
+    <ClInclude Include="..\..\Common\Map\Json.h">
       <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
-    <ClInclude Include="mapData.h">
-      <Filter>Map</Filter>
+    <ClInclude Include="..\..\Common\Map\MapData.h">
+      <Filter>소스 파일\헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\Common\Map\HeightField.h">
+      <Filter>소스 파일\헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\Common\Map\Physics.h">
+      <Filter>소스 파일\헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\Common\Map\World.h">
+      <Filter>소스 파일\헤더 파일</Filter>
     </ClInclude>
     <ClInclude Include="GameMgr.h">
       <Filter>소스 파일\헤더 파일</Filter>

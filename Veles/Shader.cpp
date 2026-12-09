@@ -4,6 +4,7 @@
 
 #include "stdafx.h"
 #include "Shader.h"
+#include "SharedMap.h"
 #include "DDSTextureLoader12.h"
 
 CShader::CShader()
@@ -784,16 +785,19 @@ void InstancingShader::BuildObjects(ID3D12Device* pd3dDevice, ID3D12GraphicsComm
 {
 	CHeightMapTerrain* pTerrain = (CHeightMapTerrain*)pContext;
 
-	int xObjects = 20;
-	int yObjects = 3;
-	int zObjects = 7;
+	// 벽 배치는 서버와 같은 맵 파일 (Common/Map/boby_map.json).
+	// 이 셰이더는 x 축을 따라 늘어선 벽(가로벽) 타일을 그린다 (통로로 비운 칸은 제외).
+	const mapdata::MapData &mapDef = GetSharedMap().data;
+	std::vector<mapdata::WallTile> tiles;
+	for (const auto &t : mapDef.WallTiles())
+		if (t.axis == mapdata::WallAxis::X)
+			tiles.push_back(t);
 
-	float xPosition, yPosition, zPosition;
-	float wallSize = 250;
+	float wallSize = mapDef.tiles.size;
 
 	XMMATRIX xmmWorld;
 
-	numObjects = 1331;
+	numObjects = static_cast<int>(tiles.size());
 
 	CTexture* pTexture = new CTexture(2, RESOURCE_TEXTURE2D_ARRAY, 0, 1);
 	pTexture->LoadTextureFromFile(pd3dDevice, pd3dCommandList, L"Image/stone2.dds", RESOURCE_TEXTURE2D, 0);
@@ -810,109 +814,21 @@ void InstancingShader::BuildObjects(ID3D12Device* pd3dDevice, ID3D12GraphicsComm
 	pCubeMaterial->SetReflection(0);
 
 	//(10/13) 크기 조정
-	CCubeMeshNormalMapTextured* pCubeLineMesh = new CCubeMeshNormalMapTextured(pd3dDevice, pd3dCommandList, wallSize, wallSize, wallSize / 10); //가로벽
+	CCubeMeshNormalMapTextured* pCubeLineMesh = new CCubeMeshNormalMapTextured(pd3dDevice, pd3dCommandList, wallSize, wallSize, mapDef.tiles.thickness); //가로벽
 	BoundingOrientedBox linebb = pCubeLineMesh->GetBoundingBox();
 
 	wallObjects.reserve(numObjects);
 
 	CTestWallObject* testWallObject = NULL;
 
-	for (int x = 0; x < xObjects; x++)
+	for (const auto &t : tiles)
 	{
-		for (int z = 0; z < zObjects; z++)
-		{
-			for (int y = 0; y < yObjects; y++)
-			{
-				if (z == 0)
-				{
-					//가로 벽
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = linebb;
-					xPosition = x * wallSize + 200;
-					zPosition = z * wallSize * 3 + 100;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject); 
-				}
-				//외각벽
-				if (z == zObjects - 1)
-				{
-					//가로 벽
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = linebb;
-					xPosition = x * wallSize + 200;
-					zPosition = 5045.f;
-
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject);
-				}
-				//중앙 큰방 출구쪽 가로벽
-				if (x != 15 || y != 0)
-				{
-					//가로 벽
-					xPosition = x * wallSize + 200;
-					zPosition = 1815;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) - 50 + wallSize * (0.5f + y);
-					if ((x != 1 && x != 2 || y == 2))
-					{
-						testWallObject = new CTestWallObject(1);
-						testWallObject->objectBoundingBox = linebb;
-
-						testWallObject->SetPosition(xPosition, yPosition, zPosition);
-						xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-						testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-
-						wallObjects.push_back(testWallObject);
-					}
-				}
-
-				//시작 방 기준 오른쪽벽
-				if ((x != xObjects - 2 || y != 0))
-				{
-					//가로 벽
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = linebb;
-					xPosition = x * wallSize + 200;
-					zPosition = 4245.f;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + 40 + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject);
-				}
-
-				//보스방 가로벽
-				if (x != 2 || y != 0)
-				{
-					//가로 벽
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = linebb;
-					xPosition = x * wallSize + 200;
-					zPosition = 1060;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + 50 + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject);
-				}
-
-			}
-
-		}
+		testWallObject = new CTestWallObject(1);
+		testWallObject->objectBoundingBox = linebb;
+		testWallObject->SetPosition(t.center.x, t.center.y, t.center.z);
+		xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
+		testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
+		wallObjects.push_back(testWallObject);
 	}
 	//cout << wallObjects.size() << endl;
 	wallObjects.at(0)->SetMesh(0, pCubeLineMesh);
@@ -978,16 +894,19 @@ void InstancingRowShader::BuildObjects(ID3D12Device* pd3dDevice, ID3D12GraphicsC
 {
 	CHeightMapTerrain* pTerrain = (CHeightMapTerrain*)pContext;
 
-	int xObjects = 20;
-	int yObjects = 3;
-	int zObjects = 7;
+	// 벽 배치는 서버와 같은 맵 파일 (Common/Map/boby_map.json).
+	// 이 셰이더는 z 축을 따라 늘어선 벽(세로벽) 타일을 그린다 (통로로 비운 칸은 제외).
+	const mapdata::MapData &mapDef = GetSharedMap().data;
+	std::vector<mapdata::WallTile> tiles;
+	for (const auto &t : mapDef.WallTiles())
+		if (t.axis == mapdata::WallAxis::Z)
+			tiles.push_back(t);
 
-	float xPosition, yPosition, zPosition;
-	float wallSize = 250;
+	float wallSize = mapDef.tiles.size;
 
 	XMMATRIX xmmWorld;
 
-	numObjects = 519;
+	numObjects = static_cast<int>(tiles.size());
 
 	CTexture* pTexture = new CTexture(2, RESOURCE_TEXTURE2D_ARRAY, 0, 1);
 	pTexture->LoadTextureFromFile(pd3dDevice, pd3dCommandList, L"Image/stone2.dds", RESOURCE_TEXTURE2D, 0);
@@ -1004,69 +923,21 @@ void InstancingRowShader::BuildObjects(ID3D12Device* pd3dDevice, ID3D12GraphicsC
 	pCubeMaterial->SetReflection(0);
 
 	//(10/13) 크기 조정
-	CCubeMeshNormalMapTextured* pCubeRowMesh = new CCubeMeshNormalMapTextured(pd3dDevice, pd3dCommandList, wallSize / 10, wallSize, wallSize); //세로벽
+	CCubeMeshNormalMapTextured* pCubeRowMesh = new CCubeMeshNormalMapTextured(pd3dDevice, pd3dCommandList, mapDef.tiles.thickness, wallSize, wallSize); //세로벽
 	BoundingOrientedBox Rowbb = pCubeRowMesh->GetBoundingBox();
 
 	wallObjects.reserve(numObjects);
 
 	CTestWallObject* testWallObject = NULL;
 
-	for (int x = 0; x < xObjects; x++)
+	for (const auto &t : tiles)
 	{
-		for (int z = 0; z < zObjects; z++)
-		{
-			for (int y = 0; y < yObjects; y++)
-			{
-				if (z == 0)
-				{
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = Rowbb;
-
-					xPosition = z * wallSize * 3 + 100;
-					zPosition = x * wallSize + 200;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject); 
-				}
-				//외각벽
-				if (z == zObjects - 1)
-				{
-					//가로 벽
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = Rowbb;
-
-					xPosition = 5045.f;
-					zPosition = x * wallSize + 200;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + wallSize * (0.5f + y);
-
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-					wallObjects.push_back(testWallObject);
-				}
-				//마그마방 입구기준 오른쪽벽
-				if ((x != 1 && x != 5 && x != xObjects - 2) || y != 0)
-				{
-					//세로 벽ㄴ
-					testWallObject = new CTestWallObject(1);
-					testWallObject->objectBoundingBox = Rowbb;
-					xPosition = 1170;
-					zPosition = x * (wallSize)+200;
-					yPosition = pTerrain->GetHeight(xPosition, zPosition) + 55 + (wallSize) * (0.5f + y);
-					testWallObject->SetPosition(xPosition, yPosition, zPosition);
-					xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
-					testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
-
-					wallObjects.push_back(testWallObject);
-				}
-			}
-
-		}
+		testWallObject = new CTestWallObject(1);
+		testWallObject->objectBoundingBox = Rowbb;
+		testWallObject->SetPosition(t.center.x, t.center.y, t.center.z);
+		xmmWorld = XMLoadFloat4x4(&testWallObject->GetWorldMatrix());
+		testWallObject->objectBoundingBox.Transform(testWallObject->objectBoundingBox, xmmWorld);
+		wallObjects.push_back(testWallObject);
 	}
 	wallObjects.at(0)->SetMesh(0, pCubeRowMesh);
 	wallObjects.at(0)->SetMaterial(pCubeMaterial);

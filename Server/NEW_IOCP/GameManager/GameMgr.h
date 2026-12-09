@@ -1,25 +1,19 @@
 #pragma once
 #include "../stdafx.h"
-#include "../MapData/mapData.h"
 
 class GameMgr
 {
 private:
-    // 높이맵 크기와 스케일은 클라이언트와 같은 값을 쓰도록 Common/MapLayout.h 에서 가져온다
-    static constexpr int MAP_WIDTH = map_layout::kHeightMapSize;
-    static constexpr int MAP_HEIGHT = map_layout::kHeightMapSize;
-    static constexpr float SCALE_X = map_layout::kScaleX;
-    static constexpr float SCALE_Y = map_layout::kScaleY;
-    static constexpr float SCALE_Z = map_layout::kScaleZ;
+    // 맵 (Common/Map/boby_map.json). 서버를 시작할 때 한 번 로드해서 모든 방이 같이 쓴다 (읽기 전용).
+    const mapdata::World *world_;
 
     vector<NPC> npc_;
 
     chrono::system_clock::time_point lastUpdateDuration_;
     chrono::system_clock::time_point lastUpdateTime_;
 
-    vector<Structure> structures_;
-    vector<BoundingOrientedBox> lavaZones_;
     vector<INTERACTION> interactions_;
+    vector<mapdata::Aabb> objectBoxes_; // interactions_[i] 의 충돌 박스 (오브젝트는 움직이지 않음)
     vector<ZONE> zones_;
     vector<RangeAttack> rangeAttacks_;
 
@@ -30,15 +24,24 @@ private:
     vector<RangeAttack> stoneAttacks_;
     chrono::system_clock::time_point lastStoneAttackTime_;
 
+    // 이동을 막는 박스: 벽, 난간, 그리고 지금 닫혀 있는 문 / 상자 / 레버
+    std::vector<const mapdata::Aabb *> CollectBlockers() const;
+    bool AllLeversPulled() const;
+    // 광선이 지형이나 벽(난간 제외)에 처음 닿는 거리. 닿지 않으면 FLT_MAX.
+    float StaticHitDistance(const Vector3 &origin, const Vector3 &direction) const;
+    void ApplyHitToNpc(int p_id, int object_id);
+
 public:
     GameMgr();
     ~GameMgr();
 
-    unique_ptr<CHeightMapImage> mapData;
     bool isRunning = false;
     bool isEnding = false;
     int roomId;
     int playerIds[MAX_NUM_PLAYER];
+
+    // 공용 맵을 로드한다 (처음 한 번). 실패하면 이유를 출력하고 서버를 종료한다.
+    static const mapdata::World &SharedWorld();
 
     Vector3 GetPositionToHeightMap(float x, float z, float addy) const;
 
@@ -51,9 +54,6 @@ public:
     void CheckPlayerDead(int p_id);
     void ProcessKeyInput(cs_ingame_packet cspacket);
     void ProcessPacket(int p_id, unsigned char *p_buf);
-
-    void CheckPlayerCollision(int id) const;
-    void CheckNPCCollision(int id);
 
     //bullet collision
     bool CollideObjectByRayIntersection(const BoundingOrientedBox &objectBoundingBox, const Vector3 &position,

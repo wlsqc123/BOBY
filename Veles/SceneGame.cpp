@@ -4,6 +4,7 @@
 
 #include "stdafx.h"
 #include "SceneGame.h"
+#include "SharedMap.h"
 #include <random>
 SceneGame::SceneGame() : Scene()
 {
@@ -46,7 +47,12 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "Shader Compile" << endl;
 
 	gsSkyBox = new CSkyBox(pd3dDevice, pd3dCommandList, gsRootSignature);	
-	gsTerrain = new CHeightMapTerrain(pd3dDevice, pd3dCommandList, gsRootSignature, _T("Image/map1-4.raw"), 513, 513, 513, 513, Vector3(10.0f, 25.0f, 10.0f));
+	// 지형: 서버와 같은 맵 파일의 높이맵 (Common/Map/boby_map.json -> map1.raw)
+	const mapdata::MapData &mapDef = GetSharedMap().data;
+	const std::wstring terrainPath(mapDef.heightMap.resolvedPath.begin(), mapDef.heightMap.resolvedPath.end());
+	const int mapSize = mapDef.heightMap.size;
+	gsTerrain = new CHeightMapTerrain(pd3dDevice, pd3dCommandList, gsRootSignature, terrainPath.c_str(), mapSize, mapSize, mapSize, mapSize,
+		Vector3(mapDef.heightMap.scale.x, mapDef.heightMap.scale.y, mapDef.heightMap.scale.z));
 
 	gsShotgunPlayer = new CShotgunPlayer(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, 1, skinShader, uiShader);
 	gsRiflePlayer = new CRiflePlayer(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, 1, skinShader, uiShader);
@@ -59,9 +65,13 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	gsLavaInfo->gGridSpatialStep = gsLavaMgr->SpatialStep();
 	gsLavaInfo->gTextureAnimation = Matrix4x4(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
 
-	CTerrainLava* lavaObject = new CTerrainLava(pd3dDevice, pd3dCommandList, gsRootSignature, 1500, 1500, gsLavaMgr->RowCount(), gsLavaMgr->ColumnCount(), lavaShader);
-	lavaObject->SetPosition(Vector3(665.265, 1260, 3328.36));
-	gsLavaObject.push_back(lavaObject);
+	// 용암 표면: 위치와 크기는 맵 파일 (lava[].visualCenter / visualSize / surfaceY)
+	for (const auto& lava : mapDef.lava)
+	{
+		CTerrainLava* lavaObject = new CTerrainLava(pd3dDevice, pd3dCommandList, gsRootSignature, lava.visualSize.x, lava.visualSize.z, gsLavaMgr->RowCount(), gsLavaMgr->ColumnCount(), lavaShader);
+		lavaObject->SetPosition(Vector3(lava.visualCenter.x, lava.surfaceY, lava.visualCenter.z));
+		gsLavaObject.push_back(lavaObject);
+	}
 
 	gsOtherPlayer.reserve(MAX_NUM_PLAYER - 1);
 	gsMonster.reserve(MAX_NUM_OBJECT);
@@ -247,21 +257,13 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 		gsEffectRangeAttack.push_back(ra);
 	}
 
-	ZONE zone;
-	//시작방
-	zone.monsterID = { 3,4,10,11 };
-	gsZone.push_back(zone);
-	//중앙방
-	zone.monsterID = { 0,1,5,6,7,12,13,14 };
-	gsZone.push_back(zone);
-	zone.monsterID = { 2, 15 ,16 };
-	gsZone.push_back(zone);
-	//안개방?
-	zone.monsterID = { 8 };
-	gsZone.push_back(zone);
-	//보스방
-	zone.monsterID = { 9 };
-	gsZone.push_back(zone);
+	// 구역별 몬스터: 서버와 같은 맵 파일 (monsters[].zone 에서 만든 목록)
+	for (const auto& zoneDef : mapDef.zones)
+	{
+		ZONE zone;
+		zone.monsterID = zoneDef.monsters;
+		gsZone.push_back(zone);
+	}
 
 
 	BuildLightsAndMaterials();
