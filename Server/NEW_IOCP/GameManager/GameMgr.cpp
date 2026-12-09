@@ -229,7 +229,7 @@ void GameMgr::InitGame(int id[4])
                 new_npc.hp = 200;
                 new_npc.attackRange = 1300;
                 new_npc.sight = 1500;
-                new_npc.speed = 8;
+                new_npc.speed = 480; // 초당 (예전 서버 틱당 8, 틱은 약 60Hz)
                 new_npc.coolTime = 1000;
                 break;
             case mapdata::MonsterType::Golem:
@@ -237,7 +237,7 @@ void GameMgr::InitGame(int id[4])
                 new_npc.hp = 3500;
                 new_npc.attackRange = 300;
                 new_npc.sight = 350;
-                new_npc.speed = 10;
+                new_npc.speed = 600; // 초당 (예전 틱당 10)
                 new_npc.coolTime = 1800;
                 break;
             case mapdata::MonsterType::Ogre:
@@ -245,7 +245,7 @@ void GameMgr::InitGame(int id[4])
                 new_npc.hp = 250;
                 new_npc.attackRange = 150;
                 new_npc.sight = 500;
-                new_npc.speed = 8;
+                new_npc.speed = 480; // 초당 (예전 서버 틱당 8, 틱은 약 60Hz)
                 new_npc.coolTime = 1000;
                 break;
             }
@@ -332,7 +332,7 @@ void GameMgr::InitGame(int id[4])
     {
         RangeAttack ra;
         ra.pos = Vector3(0, 0, 0);
-        ra.speed = 10;
+        ra.speed = 600; // 낙석: 초당 낙하 거리 (예전 틱당 10)
         ra.OOBB.Center = ra.pos;
         ra.OOBB.Extents = Vector3(50, 37, 75);
         ra.activeEnable = false;
@@ -342,7 +342,7 @@ void GameMgr::InitGame(int id[4])
     {
         RangeAttack ra;
         ra.pos = Vector3(0, 0, 0);
-        ra.speed = 10;
+        ra.speed = 600; // 낙석: 초당 낙하 거리 (예전 틱당 10)
         ra.OOBB.Center = ra.pos;
         ra.OOBB.Extents = Vector3(30, 22.5, 37);
         ra.activeEnable = false;
@@ -405,6 +405,7 @@ void GameMgr::Update()
     const auto now = chrono::system_clock::now();
     // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
     const float dt = (std::min)((std::max)(SecondsBetween(currentUpdateTime, now), 0.f), 0.1f);
+    updateSeconds_ = dt; // TracePlayer 의 이동량에 사용 (몬스터, 투사체, 낙석 속도는 모두 초당)
 
     for (int n_id = 0; n_id < MAX_NUM_OBJECT; ++n_id)
     {
@@ -475,7 +476,7 @@ void GameMgr::Update()
     {
         if (!ra.activeEnable)
             continue;
-        ra.pos = ra.pos + ra.look * ra.speed;
+        ra.pos = ra.pos + ra.look * (ra.speed * dt);
         ra.OOBB.Center = ra.pos;
         if (chrono::system_clock::now() - ra.liveTime > chrono::seconds(3))
         {
@@ -528,7 +529,7 @@ void GameMgr::Update()
     {
         if (!st.activeEnable)
             continue;
-        st.pos.y -= st.speed;
+        st.pos.y -= st.speed * dt;
         st.OOBB.Center = st.pos;
         // 4초가 지나거나 땅에 닿으면 사라짐
         if (chrono::system_clock::now() - st.liveTime > chrono::seconds(4) ||
@@ -576,7 +577,7 @@ void GameMgr::TracePlayer(int n_id)
     Vector3 player_pos = arr_player[p_id].CurPos;
     player_pos.y -= 20;
     float dis = Vector3::Distance(npc_[n_id].CurPos, player_pos);
-    float speed = npc_[n_id].speed;
+    float speed = npc_[n_id].speed * updateSeconds_; // 이번 Update 동안 움직일 거리
     if (isSlowed_)
         speed *= 0.5;
 
@@ -633,7 +634,7 @@ void GameMgr::AttackPlayer(int n_id)
                     world._42 = p.pos.y;
                     world._43 = p.pos.z;
                     p.OOBB.Transform(p.OOBB, XMLoadFloat4x4(&world));
-                    p.speed = 25;
+                    p.speed = 1500; // 초당 (예전 틱당 25)
                     p.look = (arr_player[p_id].CurPos - npc_[n_id].CurPos).normalized();
                     p.activeEnable = true;
                     p.liveTime = chrono::system_clock::now();

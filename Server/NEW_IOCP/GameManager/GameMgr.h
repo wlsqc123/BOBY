@@ -24,12 +24,13 @@ private:
     vector<RangeAttack> stoneAttacks_;
     chrono::system_clock::time_point lastStoneAttackTime_;
 
+    float updateSeconds_ = 0.f; // 지금 Update 가 처리하는 시간 (지난 Update 이후, 최대 0.1초)
+
     // 이동을 막는 박스: 벽, 난간, 그리고 지금 닫혀 있는 문 / 상자 / 레버
     std::vector<const mapdata::Aabb *> CollectBlockers() const;
     bool AllLeversPulled() const;
     // 광선이 지형이나 벽(난간 제외)에 처음 닿는 거리. 닿지 않으면 FLT_MAX.
     float StaticHitDistance(const Vector3 &origin, const Vector3 &direction) const;
-    void ApplyHitToNpc(int p_id, int object_id);
 
 public:
     GameMgr();
