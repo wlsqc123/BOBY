@@ -90,7 +90,7 @@ struct player_status
 {
     int maxhp = 0;
     int hp = 0;
-    float speed = 5.f;
+    float speed = 300.f; // 초당 이동 거리 (예전 "입력 1번당 5" 를 Veles 의 60Hz 입력 기준으로 환산)
     float attackSpeed = 0;
     float attackDamage = 0;
     int heal = 0;

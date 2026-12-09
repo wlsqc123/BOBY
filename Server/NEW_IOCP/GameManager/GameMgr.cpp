@@ -749,16 +749,17 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
     Player &pl = arr_player[p_id];
     const mapdata::PhysicsConfig &physics = world_->data.physics;
 
-    // 지난 입력 이후 흐른 시간 (중력, 용암 피해). 첫 패킷이나 오래 끊겼다 온 경우는 제한
+    // 지난 입력 이후 흐른 시간 (이동, 중력, 용암 피해). 첫 패킷이나 오래 끊겼다 온 경우는 제한
     const auto now = chrono::system_clock::now();
     const float dt = (std::min)((std::max)(SecondsBetween(pl.lastMoveTime, now), 0.f), 0.1f);
     pl.lastMoveTime = now;
 
     if (pl.state != Dead)
     {
-        // 이동량은 입력 한 번에 speed 만큼 (기존과 같음). 바라보는 방향 기준으로 앞뒤 / 좌우
+        // 이동량 = 초당 속도 x 지난 입력 이후 시간. 클라이언트가 입력을 30Hz 로 보내든 60Hz 로 보내든
+        // 같은 시간 동안 같은 거리를 간다. 바라보는 방향 기준으로 앞뒤 / 좌우
         const Vector3 &look = cs_packet->lookDirection;
-        const float speed = pl.status.speed;
+        const float speed = pl.status.speed * dt;
         float dx = 0.f, dz = 0.f;
         if (cs_packet->input.Key_W)
         {

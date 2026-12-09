@@ -9,6 +9,7 @@
 //  4. E 로 문을 열면 통과
 //  5. 북쪽 바깥 벽에 막힌 뒤 비스듬히 밀면 벽을 따라 미끄러짐
 //  6. 이동 후 높이가 지형 + playerHeightOffset (중력, 오르막)
+//  7. 이동이 시간 기반인지: 입력을 30Hz 로 보내든 60Hz 로 보내든 1초에 같은 거리(초당 속도)를 감
 // 출력의 "SMOKE:" 줄은 CI 가 annotation 으로 남긴다.
 
 #include "GameSession.h"
@@ -76,6 +77,23 @@ bool Send(GameSession &me, const KeyInput &in, const Vector3 &look, int n, std::
             std::this_thread::sleep_for(gap);
     }
     return true;
+}
+
+// seconds 동안 interval 간격으로 W 입력을 보낸다 (실제 클라이언트처럼). 서버 이동은 시간 기반이다.
+void Walk(GameSession &me, const Vector3 &look, double seconds, std::chrono::milliseconds interval)
+{
+    KeyInput forward;
+    forward.Key_W = true;
+    const auto start = std::chrono::steady_clock::now();
+    const auto end = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                 std::chrono::duration<double>(seconds));
+    auto next = start;
+    while (std::chrono::steady_clock::now() < end)
+    {
+        Send(me, forward, look, 1);
+        next += interval;
+        std::this_thread::sleep_until(next);
+    }
 }
 
 // 아무 키도 누르지 않은 입력을 시간 간격을 두고 보내서 중력이 자리 잡게 한다
@@ -211,9 +229,7 @@ int main(int argc, char **argv)
     const mapdata::MapObject &door = map.objects[6];
     const mapdata::Aabb door_box = g_world.ObjectBox(door);
     const float half_x = map.physics.playerHalfExtents.x;
-    KeyInput forward;
-    forward.Key_W = true;
-    Send(me, forward, Vector3{1, 0, 0}, 200);
+    Walk(me, Vector3{1, 0, 0}, 3.0, 16ms); // 문까지 약 610, 초당 300
     Settle(me);
     {
         const auto &p = Me(me).position;
@@ -233,7 +249,7 @@ int main(int argc, char **argv)
     use.Key_E = true;
     Send(me, use, Vector3{1, 0, 0}, 1);
     Report(me.Snapshot().interactions[6].isInteracting, "E opens the start room door");
-    Send(me, forward, Vector3{1, 0, 0}, 100);
+    Walk(me, Vector3{1, 0, 0}, 2.0, 16ms);
     Settle(me);
     {
         const float x = Me(me).position.x;
@@ -244,8 +260,30 @@ int main(int argc, char **argv)
         }
     }
 
+    // 7. 시간 기반 이동: 같은 1초 동안 30Hz 와 60Hz 로 입력을 보내도 이동 거리가 같아야 한다
+    //    (예전처럼 "입력 1번당 5" 였다면 30Hz 는 150, 60Hz 는 300)
+    {
+        const float speed = 300.f; // player_status::speed 기본값 (초당)
+        float distances[2];
+        const std::chrono::milliseconds intervals[2] = {33ms, 16ms};
+        for (int k = 0; k < 2; ++k)
+        {
+            Settle(me);
+            const auto before = Me(me).position;
+            Walk(me, Vector3{1, 0, 0}, 1.0, intervals[k]);
+            const auto after = Me(me).position;
+            distances[k] = std::sqrt((after.x - before.x) * (after.x - before.x) +
+                                     (after.z - before.z) * (after.z - before.z));
+        }
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "1s walk: %.1f at 30Hz, %.1f at 60Hz (expected about %.0f)", distances[0],
+                      distances[1], speed);
+        const bool ok = std::fabs(distances[0] - speed) < speed * 0.15f && std::fabs(distances[1] - speed) < speed * 0.15f;
+        Report(ok, std::string("movement is time-based: ") + buf);
+    }
+
     // 5. 북쪽 바깥 벽에 막힌 뒤 비스듬히 밀면 벽을 따라 미끄러짐
-    Send(me, forward, Vector3{0, 0, 1}, 200);
+    Walk(me, Vector3{0, 0, 1}, 2.0, 16ms);
     Settle(me);
     float wall_z = 0.f;
     for (const auto &w : map.walls)
@@ -258,10 +296,10 @@ int main(int argc, char **argv)
     }
     {
         const float x_before = Me(me).position.x;
-        Send(me, forward, Normalize(1, 1), 100);
+        Walk(me, Normalize(1, 1), 1.5, 16ms); // x 쪽으로 약 300 * 0.707 * 1.5 = 318
         Settle(me);
         const auto &p = Me(me).position;
-        Report(p.z <= wall_z + 0.1f && p.x - x_before > 300.f,
+        Report(p.z <= wall_z + 0.1f && p.x - x_before > 250.f,
                "pushing diagonally slides along the wall: dx=" + std::to_string(p.x - x_before) +
                    " z=" + std::to_string(p.z));
         {
