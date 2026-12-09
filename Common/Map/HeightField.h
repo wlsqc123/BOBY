@@ -9,7 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -20,15 +20,15 @@ class HeightField
 public:
     bool Load(const std::string &path, int size, const Vec3 &scale, std::string &error)
     {
-        std::FILE *f = std::fopen(path.c_str(), "rb");
+        std::ifstream f(path, std::ios::binary);
         if (!f)
         {
             error = "cannot open height map " + path;
             return false;
         }
         std::vector<std::uint8_t> file(static_cast<size_t>(size) * size);
-        const size_t n = std::fread(file.data(), 1, file.size(), f);
-        std::fclose(f);
+        f.read(reinterpret_cast<char *>(file.data()), static_cast<std::streamsize>(file.size()));
+        const size_t n = static_cast<size_t>(f.gcount());
         if (n != file.size())
         {
             error = "height map " + path + " is " + std::to_string(n) + " bytes, expected " +

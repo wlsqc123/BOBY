@@ -222,7 +222,10 @@ int main(int argc, char **argv)
         std::snprintf(buf, sizeof(buf), "x=%.2f (expected %.2f), z=%.2f", p.x, expected_x, p.z);
         Report(std::fabs(p.x - expected_x) < 0.1f && std::fabs(p.z - map.playerSpawns[0].z) < 0.01f,
                std::string("walking east stops at the closed door: ") + buf);
-        Report(OnGround(me, &detail), "on the ground after walking: " + detail);
+        {
+            const bool grounded = OnGround(me, &detail); // detail 을 채운 뒤 메시지를 만든다
+            Report(grounded, "on the ground after walking: " + detail);
+        }
     }
 
     // 4. E 로 문을 열고 통과
@@ -235,7 +238,10 @@ int main(int argc, char **argv)
     {
         const float x = Me(me).position.x;
         Report(x > door_box.max.x + half_x + 100.f, "walked through the open door: x=" + std::to_string(x));
-        Report(OnGround(me, &detail), "on the ground past the door: " + detail);
+        {
+            const bool grounded = OnGround(me, &detail); // detail 을 채운 뒤 메시지를 만든다
+            Report(grounded, "on the ground past the door: " + detail);
+        }
     }
 
     // 5. 북쪽 바깥 벽에 막힌 뒤 비스듬히 밀면 벽을 따라 미끄러짐
@@ -258,7 +264,10 @@ int main(int argc, char **argv)
         Report(p.z <= wall_z + 0.1f && p.x - x_before > 300.f,
                "pushing diagonally slides along the wall: dx=" + std::to_string(p.x - x_before) +
                    " z=" + std::to_string(p.z));
-        Report(OnGround(me, &detail), "on the ground after sliding: " + detail);
+        {
+            const bool grounded = OnGround(me, &detail); // detail 을 채운 뒤 메시지를 만든다
+            Report(grounded, "on the ground after sliding: " + detail);
+        }
     }
 
     for (auto *s : g_all)
