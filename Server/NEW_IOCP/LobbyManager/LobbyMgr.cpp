@@ -28,23 +28,46 @@ LobbyMgr::~LobbyMgr()
 
 namespace
 {
-// DB 스레드가 넘긴 결과 콜백. IOCP 큐에 넣어 워커 스레드가 OP_DB 로 꺼내 실행한다.
+// 다른 스레드(DB 스레드, 틱 스레드)가 워커 스레드에게 넘기는 일. IOCP 큐에 넣어 워커가 OP_DB 로 꺼내 실행한다.
 struct DbCompletion : EX_OVER
 {
     std::function<void()> fn;
 };
+
+void PostToWorker(HANDLE iocp, std::function<void()> fn)
+{
+    auto *c = new DbCompletion;
+    memset(&c->m_over, 0, sizeof(c->m_over));
+    c->m_op = OP_DB;
+    c->fn = std::move(fn);
+    if (!PostQueuedCompletionStatus(iocp, 0, 0, &c->m_over))
+        delete c; // 큐에 못 넣으면 버린다 (서버 종료 중)
+}
 } // namespace
+
+void LobbyMgr::run_on_worker(std::function<void()> fn)
+{
+    PostToWorker(iocp_, std::move(fn));
+}
+
+void LobbyMgr::request_disconnect(int p_id, unsigned int serial, const char *reason)
+{
+    // 예전에는 다른 스레드에서 소켓을 shutdown 하고, 걸려 있던 수신이 실패로 끝나면 워커가 정리하기를 기다렸다.
+    // shutdown 만으로는 그 수신이 끝난다는 보장이 없어서 연결이 반쯤 닫힌 채 남을 수 있었다 (CI 에서 로그인 시간 제한이
+    // 동작했는데도 클라이언트 쪽 연결이 닫히지 않음). 이제 워커에게 직접 맡긴다: 워커가 disconnect 해서 소켓을 닫는다.
+    std::string why = reason;
+    run_on_worker([this, p_id, serial, why] {
+        if (arr_player[p_id].connSerial != serial)
+            return; // 이미 끊기고 다른 접속자가 받은 슬롯
+        LOG_WARN("player %d: %s, disconnect", p_id, why.c_str());
+        disconnect(p_id);
+    });
+}
 
 void LobbyMgr::StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp)
 {
-    db.Start(std::move(database), [iocp](std::function<void()> fn) {
-        auto *c = new DbCompletion;
-        memset(&c->m_over, 0, sizeof(c->m_over));
-        c->m_op = OP_DB;
-        c->fn = std::move(fn);
-        if (!PostQueuedCompletionStatus(iocp, 0, 0, &c->m_over))
-            delete c; // 큐에 못 넣으면 결과를 버린다 (서버 종료 중)
-    });
+    iocp_ = iocp;
+    db.Start(std::move(database), [iocp](std::function<void()> fn) { PostToWorker(iocp, std::move(fn)); });
     if (db.Connected())
         LOG_INFO("[db] %s connected", db.Kind());
     else
@@ -54,7 +77,7 @@ void LobbyMgr::StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp)
 void LobbyMgr::check_login_timeouts()
 {
     // 0번 틱 스레드. 접속만 하고 로그인하지 않는 연결(슬롯만 차지하는 공격 등)을 정리한다.
-    // 정리(disconnect)는 워커 스레드가 한다: 소켓을 shutdown 하면 걸려 있는 수신이 끝나며 워커가 disconnect 한다.
+    // 정리(disconnect)는 워커 스레드가 한다 (request_disconnect 로 넘김).
     static auto last = chrono::steady_clock::now();
     const auto now = chrono::steady_clock::now();
     if (loginTimeoutSec <= 0 || now - last < chrono::seconds(1))
@@ -68,8 +91,9 @@ void LobbyMgr::check_login_timeouts()
             continue;
         pl.loginTimedOut = true;
         ++g_stats.loginTimeouts;
-        LOG_WARN("player %d: no login within %d s, disconnect", i, loginTimeoutSec);
-        shutdown(pl.m_socket, SD_BOTH);
+        char why[64];
+        std::snprintf(why, sizeof(why), "no login within %d s", loginTimeoutSec);
+        request_disconnect(i, pl.connSerial, why);
     }
 }
 
@@ -387,11 +411,10 @@ void LobbyMgr::do_send(int p_id, void *p)
             --g_stats.sendsPending;
             ++g_stats.sendFailures;
             // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다.
-            // 정리(disconnect)는 워커 스레드에서만 한다: 소켓을 shutdown 하면 걸려 있는 수신이 실패로 끝나고,
-            // 워커가 그 통지를 받아 disconnect 한다. (AI 스레드에서 방 목록을 고치지 않게)
+            // 정리(disconnect)는 워커 스레드에서만 한다 (틱 스레드에서 방 목록을 고치지 않게): 워커에게 넘긴다.
             delete s_over;
-            display_error("WSASend : ", err_no);
-            shutdown(arr_player[p_id].m_socket, SD_BOTH);
+            display_error("WSASend", err_no);
+            request_disconnect(p_id, arr_player[p_id].connSerial, "send failed");
         }
     }
 }

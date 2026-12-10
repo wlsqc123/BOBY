@@ -25,6 +25,8 @@ namespace
 {
 int g_port = 9000, g_loginTimeout = 2, g_maxPerIp = 6;
 int g_failures = 0;
+// 세션은 끝날 때까지 지우지 않는다 (PollUntil 이 모든 세션을 돌기 때문에, 중간에 지우면 해제된 객체를 건드린다)
+std::vector<std::unique_ptr<GameSession>> g_owned;
 std::vector<GameSession *> g_all;
 
 void Report(bool ok, const std::string &what)
@@ -49,12 +51,13 @@ template <class Pred> bool PollUntil(Pred done, std::chrono::milliseconds timeou
     return false;
 }
 
-std::unique_ptr<GameSession> Open(const std::string &name, bool login = true)
+GameSession *Open(const std::string &name, bool login = true)
 {
-    std::unique_ptr<GameSession> s(new GameSession(name));
+    g_owned.emplace_back(new GameSession(name));
+    GameSession *s = g_owned.back().get();
     s->quiet = true;
     s->Connect("127.0.0.1", g_port, name.c_str(), WeaponRifle, login);
-    g_all.push_back(s.get());
+    g_all.push_back(s);
     return s;
 }
 
@@ -112,12 +115,12 @@ int main(int argc, char **argv)
 
     // 3) 한 IP 에서 너무 많은 접속: normal 1개 + (제한 - 1)개는 받고, 그다음은 끊긴다
     {
-        std::vector<std::unique_ptr<GameSession>> extra;
+        std::vector<GameSession *> extra;
         for (int i = 0; i < g_maxPerIp - 1; ++i)
             extra.push_back(Open("ip" + std::to_string(i)));
         const bool all_in = PollUntil(
             [&] {
-                for (auto &s : extra)
+                for (auto *s : extra)
                     if (!InLobby(*s))
                         return false;
                 return true;

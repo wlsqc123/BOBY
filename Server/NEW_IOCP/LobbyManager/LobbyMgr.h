@@ -32,6 +32,7 @@ public:
     // DB: 전용 스레드 하나가 처리하고 결과는 IOCP 큐(OP_DB)로 워커 스레드에 돌려준다 (DB/DBWorker.h)
     db::DBWorker db;
     void StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp);
+    HANDLE iocp_ = nullptr; // StartDB 에서 받는다 (워커 스레드에 일을 넘길 때 씀)
 
     LobbyMgr();
     ~LobbyMgr();
@@ -78,6 +79,10 @@ public:
     int loginTimeoutSec = 10;   // 접속 후 로그인(첫 로비 패킷)까지
     int maxConnPerIp = 32;      // IP 하나의 동시 접속
     void check_login_timeouts(); // 0번 틱 스레드가 1초마다
+    // 아무 스레드에서나: 워커 스레드에게 이 접속을 끊으라고 맡긴다 (IOCP 큐로). 그사이 슬롯이 새 접속자에게
+    // 넘어갔으면(serial 이 다르면) 아무것도 하지 않는다.
+    void request_disconnect(int p_id, unsigned int serial, const char *reason);
+    void run_on_worker(std::function<void()> fn);
 
 private:
     std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
