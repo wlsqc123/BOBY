@@ -123,6 +123,7 @@ private:
         int users = 0, rooms = 0;
         double tickAvg = 0, tickP99 = 0, tickMax = 0;
         long long overruns = 0;
+        long long ticks = 0; // 이 1초 동안의 틱 수 (모든 틱 스레드 합)
         double packetsIn = 0, kbIn = 0, packetsOut = 0, kbOut = 0;
         long long pending = 0;
         DbSample db;
@@ -131,6 +132,7 @@ private:
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
     {
+        s.ticks = static_cast<long long>(ticks.size());
         if (ticks.empty())
             return;
         double sum = 0;
@@ -171,7 +173,7 @@ private:
         }
         std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
-                           "db_failed,db_dropped\n");
+                           "db_failed,db_dropped,ticks\n");
         std::fflush(csv_);
     }
 
@@ -183,12 +185,12 @@ private:
         const long long unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
-        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld\n",
+        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
-                     s.db.latencyP99, s.db.failed, s.db.dropped);
+                     s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks);
         std::fflush(csv_);
     }
 

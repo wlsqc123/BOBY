@@ -27,6 +27,8 @@ if ($driver -and $localdb) {
     & $script -Test ServerDbTest.exe -Port 47912 -Title 'DB test (SQL Server, after restart)' -ServerDir server `
         -ServerArgs $dbArgs -TestArgs '--prefix sql --expect-existing'
     if ($LASTEXITCODE -ne 0) { $failed++ }
+    # 뒤의 부하 / 스트레스 테스트와 CPU 를 나눠 쓰지 않게 LocalDB 를 내린다
+    & sqllocaldb stop MSSQLLocalDB -k 2>&1 | Out-Null
 }
 else {
     Write-Output "::notice title=DB test (SQL Server LocalDB)::skipped: driver=$($driver.Name) sqllocaldb=$([bool]$localdb)"

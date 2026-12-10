@@ -66,7 +66,9 @@ struct Config
     double minSnapshotRate = 25.0; // 가장 느린 클라이언트의 초당 스냅샷 (서버는 30)
     double maxGapP99 = 100.0;      // 스냅샷 간격 p99 (ms)
     double maxLatencyP99 = 150.0;  // 입력 지연 p99 (ms)
-    double maxTickP99 = 1000.0 / 60.0; // 서버 틱 p99 (ms, 서버 CSV 가 있을 때만)
+    double maxOverrunPercent = 1.0; // 16.7ms 를 넘긴 서버 틱의 비율 (%, 서버 CSV 가 있을 때만).
+                                    // 1초마다의 p99 최댓값으로 판정하면 한 번의 순간 지연(다른 프로세스 등)에 흔들려서
+                                    // 단계 전체에서 예산을 넘긴 틱의 비율로 판정한다
 };
 Config g_cfg;
 
@@ -308,7 +310,7 @@ struct ServerRow
 {
     long long unixMs = 0;
     int users = 0;
-    double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0;
+    double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
 };
 
 std::vector<ServerRow> ReadServerStats(const std::string &path)
@@ -335,6 +337,8 @@ std::vector<ServerRow> ReadServerStats(const std::string &path)
         r.overruns = std::atof(c[7].c_str());
         r.kbOut = std::atof(c[11].c_str());
         r.pending = std::atof(c[12].c_str());
+        if (c.size() > 21)
+            r.ticks = std::atof(c[21].c_str());
         rows.push_back(r);
     }
     return rows;
@@ -351,7 +355,8 @@ struct StepResult
     double loop99 = 0, ttg99 = 0;
     size_t latSamples = 0, gapSamples = 0;
     bool hasServer = false;
-    double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0;
+    double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
+    double overrunPercent = 0;
     std::string broken; // 넘은 기준 (비어 있으면 통과)
 };
 
@@ -402,12 +407,14 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
         r.tickP99 = (std::max)(r.tickP99, row.tickP99);
         r.tickMax = (std::max)(r.tickMax, row.tickMax);
         r.overruns += row.overruns;
+        r.ticks += row.ticks;
         r.kbOut += row.kbOut;
         r.pending = (std::max)(r.pending, row.pending);
     }
     if (n == 0)
         return;
     r.hasServer = true;
+    r.overrunPercent = r.ticks > 0 ? 100.0 * r.overruns / r.ticks : 0.0;
     r.tickAvg /= n;
     r.kbOut /= n;
 }
@@ -439,9 +446,9 @@ void Judge(StepResult &r)
         std::snprintf(buf, sizeof(buf), "input delay p99 %.0f ms", r.lat99);
         add(buf);
     }
-    if (r.hasServer && r.tickP99 > g_cfg.maxTickP99)
+    if (r.hasServer && r.overrunPercent > g_cfg.maxOverrunPercent)
     {
-        std::snprintf(buf, sizeof(buf), "server tick p99 %.1f ms", r.tickP99);
+        std::snprintf(buf, sizeof(buf), "%.1f%% of server ticks over 16.7 ms", r.overrunPercent);
         add(buf);
     }
     r.broken = b;
@@ -452,8 +459,8 @@ std::string TableRow(const StepResult &r)
     char buf[512];
     char server[160] = "-";
     if (r.hasServer)
-        std::snprintf(server, sizeof(server), "%.2f / %.2f / %.2f | %.0f | %.0f", r.tickAvg, r.tickP99, r.tickMax,
-                      r.overruns, r.kbOut);
+        std::snprintf(server, sizeof(server), "%.2f / %.2f / %.2f | %.0f (%.2f%%) | %.0f", r.tickAvg, r.tickP99,
+                      r.tickMax, r.overruns, r.overrunPercent, r.kbOut);
     else
         std::snprintf(server, sizeof(server), "- | - | -");
     std::snprintf(buf, sizeof(buf), "| %d | %d | %d | %.1f (%.1f) | %.0f | %.0f / %.0f | %s | %.1f%s | %s |",
@@ -659,9 +666,10 @@ int main(int argc, char **argv)
             for (const auto &r : results)
                 std::fprintf(f, "%s\n", TableRow(r).c_str());
             std::fprintf(f, "\nLimits: slowest client >= %.0f snapshots/s, gap p99 <= %.0f ms, input delay p99 <= %.0f "
-                            "ms, server tick p99 <= %.1f ms. Bot loop p99 above 5 ms means the bots, not the server, "
-                            "were short of CPU at that step.\n",
-                         g_cfg.minSnapshotRate, g_cfg.maxGapP99, g_cfg.maxLatencyP99, g_cfg.maxTickP99);
+                            "ms, server ticks over 16.7 ms <= %.1f%% of the step's ticks. Server tick p99 / max are the worst "
+                            "one-second values. Bot loop p99 above 5 ms means the bots, not the server, were short of "
+                            "CPU at that step.\n",
+                         g_cfg.minSnapshotRate, g_cfg.maxGapP99, g_cfg.maxLatencyP99, g_cfg.maxOverrunPercent);
             std::fclose(f);
         }
     }
