@@ -159,7 +159,10 @@ jobs:
                  Where-Object { $_.draft -and $_.name -eq $title }
           foreach ($r in $old) { gh api -X DELETE "repos/${{ github.repository }}/releases/$($r.id)" | Out-Null }
           $notes = "Branch ${{ github.ref_name }}, commit ${{ github.sha }}. Built by the Build workflow; see README.txt inside the zip."
-          gh release create ci-latest BOBY-windows-x64.zip --draft --title $title --notes $notes --target ${{ github.sha }} --repo ${{ github.repository }}
+          # --target 을 주지 않는다: 기본 GITHUB_TOKEN 은 워크플로 파일을 바꾼 커밋을 대상으로 릴리스(태그)를 만들 수 없어서
+          # (403 Resource not accessible by integration) 그런 커밋에서만 실패했다. Draft 는 태그를 만들지 않으므로
+          # 대상 커밋은 notes 에만 적는다.
+          gh release create ci-latest BOBY-windows-x64.zip --draft --title $title --notes $notes --repo ${{ github.repository }}
 
       - name: Result
         if: always()
