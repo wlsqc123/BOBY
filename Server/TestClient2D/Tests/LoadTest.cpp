@@ -35,6 +35,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <share.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
+#endif
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
@@ -127,8 +132,7 @@ void Report(bool ok, const std::string &what)
 FILE *OpenWrite(const std::string &path)
 {
 #ifdef _MSC_VER
-    FILE *f = nullptr;
-    return fopen_s(&f, path.c_str(), "w") == 0 ? f : nullptr;
+    return _fsopen(path.c_str(), "w", _SH_DENYWR); // 기록 중에도 다른 프로그램이 읽을 수 있게
 #else
     return std::fopen(path.c_str(), "w");
 #endif
@@ -519,6 +523,11 @@ int main(int argc, char **argv)
         return 2;
     if (!net::Startup())
         return 2;
+#ifdef _WIN32
+    // Windows 기본 타이머 해상도는 15.6ms 라 sleep_for(5ms) 가 실제로는 15.6ms 쉰다.
+    // 그러면 봇이 소켓을 늦게 읽어서 지연과 간격이 실제보다 크게 나온다. 1ms 로 올린다.
+    timeBeginPeriod(1);
+#endif
 
     const bool stress = g_cfg.step > 0;
     const int wave_size = stress ? g_cfg.step : g_cfg.clients;

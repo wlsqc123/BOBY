@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#ifdef _MSC_VER
+#include <share.h>
+#endif
 
 class ServerStats
 {
@@ -124,8 +127,9 @@ private:
         if (csvPath.empty())
             return;
 #ifdef _MSC_VER
-        if (fopen_s(&csv_, csvPath.c_str(), "w") != 0)
-            csv_ = nullptr;
+        // fopen_s 는 파일을 독점으로 열어서 서버가 도는 동안 다른 프로그램(LoadTest)이 읽지 못한다.
+        // _fsopen + _SH_DENYWR: 쓰기만 막고 읽기는 허용
+        csv_ = _fsopen(csvPath.c_str(), "w", _SH_DENYWR);
 #else
         csv_ = std::fopen(csvPath.c_str(), "w");
 #endif

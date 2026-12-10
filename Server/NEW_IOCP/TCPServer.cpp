@@ -2,6 +2,8 @@
 #include "LobbyManager/LobbyMgr.h"
 #include "iostream"
 #include <MSWSock.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 #include <cstdlib>
 #include <string>
 
@@ -59,6 +61,9 @@ int main(int argc, char *argv[])
 
     WSADATA WSAData;
     WSAStartup(MAKEWORD(2, 2), &WSAData);
+    // Windows 기본 타이머 해상도(15.6ms)로는 AI 스레드의 60Hz 틱(16.7ms 간격) 대기가 15.6ms 단위로 끊겨
+    // 틱 간격이 들쭉날쭉해진다. 1ms 로 올린다.
+    timeBeginPeriod(1);
 
     wcout.imbue(locale("korean"));
     h_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);

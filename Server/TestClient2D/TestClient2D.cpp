@@ -15,6 +15,8 @@
 #include "../../Common/GameBalance.h"
 
 #include <windowsx.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 
 #include <algorithm>
 #include <cmath>
@@ -949,6 +951,7 @@ int main(int argc, char **argv)
         std::printf("WSAStartup failed\n");
         return 1;
     }
+    timeBeginPeriod(1); // 기본 15.6ms 타이머로는 Sleep(5) 가 15.6ms 쉬어 입력과 수신이 늦어진다
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};

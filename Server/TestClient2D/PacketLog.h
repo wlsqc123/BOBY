@@ -12,6 +12,9 @@
 #include "ProtocolShim.h"
 
 #include <cstdarg>
+#ifdef _MSC_VER
+#include <share.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -21,12 +24,12 @@
 
 namespace packettester
 {
-// MSVC 는 fopen 에 C4996 경고를 내므로 fopen_s 를 쓴다
+// MSVC 는 fopen 에 C4996 경고를 낸다. fopen_s 는 파일을 독점으로 열어 기록 중에 다른 프로그램이 읽지 못하므로
+// _fsopen + _SH_DENYWR (쓰기만 막고 읽기는 허용)
 inline FILE *OpenForWrite(const std::string &path)
 {
 #ifdef _MSC_VER
-    FILE *f = nullptr;
-    return fopen_s(&f, path.c_str(), "w") == 0 ? f : nullptr;
+    return _fsopen(path.c_str(), "w", _SH_DENYWR);
 #else
     return std::fopen(path.c_str(), "w");
 #endif
