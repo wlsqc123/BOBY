@@ -192,6 +192,13 @@ public:
         ++inputs_sent_;
     }
 
+    // 테스트용: 바이트를 그대로 보낸다 (잘못된 크기나 값의 패킷으로 서버 검증을 확인할 때)
+    void SendRaw(const void *data, int len)
+    {
+        if (sock_ != kInvalidSocket)
+            Queue(data, len);
+    }
+
     // 매 프레임 호출: 받을 수 있는 만큼 받고, 쌓인 송신 데이터를 보낸다.
     void Poll()
     {

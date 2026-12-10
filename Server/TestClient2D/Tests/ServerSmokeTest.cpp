@@ -13,6 +13,8 @@
 //  8. 동시 부하: 봇 4개가 60Hz 로 동시에 이동, 사격하고 몬스터가 쫓아와 공격하는 동안
 //     모든 입력에 응답이 오고, HP 0 인데 살아 있는 몬스터가 어떤 스냅샷에도 없음
 //     (워커 스레드와 AI 스레드가 같은 방을 동시에 고치던 경합의 증상)
+//  9. 입력 검증: 잘못된 무기 번호, 잘못된 아이템 요청, 크기가 틀린 패킷, 긴 방향 벡터,
+//     사격 연타, --cheats 없이 누른 치트 키를 서버가 막고 계속 동작함
 // 출력의 "SMOKE:" 줄은 CI 가 annotation 으로 남긴다.
 
 #include "GameSession.h"
@@ -176,8 +178,10 @@ int main(int argc, char **argv)
         // 로비 순서(= 방 안 번호)를 고정하려고 한 명씩 로비에 들어간 뒤 다음 사람이 접속
         PollUntil([&] { return g_all[i]->State() == SessionState::Lobby; }, 5000ms);
     }
-    for (auto *s : g_all)
-        s->SetReady(true, WeaponRifle);
+    // 마지막 봇은 없는 무기 번호(7)로 Ready: 서버가 소총으로 바꿔야 한다 (예전에는 탄약 0, 공격력 0)
+    for (int i = 0; i < 3; ++i)
+        g_all[i]->SetReady(true, WeaponRifle);
+    g_all[3]->SetReady(true, static_cast<WEAPON_TYPE>(7));
     const bool started = PollUntil([] {
         for (auto *s : g_all)
             if (s->State() != SessionState::InGame || s->MyIndex() < 0)
@@ -223,6 +227,11 @@ int main(int argc, char **argv)
         }
         Report(matched == static_cast<int>(map.objects.size()),
                "objects placed from the map file (" + std::to_string(matched) + "/14)");
+
+        // 없는 무기 번호(7)로 Ready 한 봇은 소총(탄약 30, 공격 간격 0.15초)으로 시작해야 한다
+        const auto &bw = me.Snapshot().players[g_all[3]->MyIndex()];
+        Report(bw.ammoCount == 30 && std::fabs(bw.status.attackSpeed - 0.15f) < 1e-4f,
+               "unknown weapon id in the lobby falls back to the rifle (ammo " + std::to_string(bw.ammoCount) + ")");
 
         const auto &npc17 = me.Snapshot().npcs[17];
         Report(npc17.healthPoints == 0 && npc17.position.x == -1000.f, "inactive monster 17 is dead and off the map");
@@ -394,6 +403,85 @@ int main(int argc, char **argv)
                              " inputs from 4 bots in 8s, every input answered with a snapshot");
         Report(zombies == 0, "no monster with hp 0 outside the Dead state (" + std::to_string(snapshots_checked) +
                                  " snapshots checked, " + std::to_string(killed) + " monsters dead at the end)");
+    }
+
+    // 9. 입력 검증
+    {
+        // 죽어 있으면 부활(2초)까지 기다린다
+        PollUntil([&] {
+            Send(me, KeyInput{}, Vector3{1, 0, 0}, 1);
+            return Me(me).state != Dead && Me(me).status.healthPoints > 0;
+        }, 6000ms);
+
+        // 잘못된 아이템 요청: 문 슬롯, 범위 밖, 음수 아이템, 닫힌 상자. 예전 서버는 첫 요청에서 종료됐다.
+        const int cases[][2] = {{6, 0}, {999, 0}, {-1, 0}, {0, -5}, {0, 0}};
+        for (const auto &c : cases)
+        {
+            cs_ingame_packet p{};
+            p.size = sizeof(p);
+            p.type = CS_INGAME_PACKET;
+            p.playerId = me.MyIndex();
+            p.lookDirection = Vector3{1, 0, 0};
+            p.cameraLook = Vector3{1, 0, 0};
+            p.item.doSend = true;
+            p.item.chestId = c[0];
+            p.item.itemId = c[1];
+            me.SendRaw(&p, sizeof(p));
+        }
+        const long long before = me.SnapshotsIn();
+        Report(PollUntil([&] { return me.SnapshotsIn() >= before + 5; }, 5000ms) &&
+                   Send(me, KeyInput{}, Vector3{1, 0, 0}, 1),
+               "bad item requests (door slot, out of range, negative, closed chest) are ignored, server keeps running");
+
+        // 크기가 틀린 패킷(8바이트)은 응답 없이 버려지고, 다음 정상 입력은 처리된다
+        const int short_packet[2] = {8, CS_INGAME_PACKET};
+        const long long before_short = me.SnapshotsIn();
+        me.SendRaw(short_packet, sizeof(short_packet));
+        const bool answered_normal = Send(me, KeyInput{}, Vector3{1, 0, 0}, 1);
+        PollUntil([] { return false; }, 300ms); // 혹시 오는 응답까지 받아 본다
+        Report(answered_normal && me.SnapshotsIn() == before_short + 1,
+               "a packet with the wrong size is dropped and the next input still works");
+
+        // 길이 10 방향 벡터로 1초 걸어도 정상 속도 (예전에는 10배)
+        Settle(me);
+        const auto p0 = Me(me).position;
+        Walk(me, Vector3{-10, 0, 0}, 1.0, 16ms);
+        const auto p1 = Me(me).position;
+        const float walked = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) + (p1.z - p0.z) * (p1.z - p0.z));
+        Report(walked > 200.f && walked < 400.f,
+               "a length-10 look vector moves at normal speed: " + std::to_string(walked) + " in 1s");
+
+        // 사격 연타: 재장전 후 1초 동안 60Hz 로 매번 사격 -> 소총(0.15초 간격)이면 10발 이하
+        KeyInput reload;
+        reload.Key_R = true;
+        Send(me, reload, Vector3{1, 0, 0}, 1);
+        Send(me, KeyInput{}, Vector3{1, 0, 0}, 50, 50ms); // 재장전 2.2초
+        const int ammo_before = Me(me).ammoCount;
+        const auto spam_start = std::chrono::steady_clock::now();
+        auto next = spam_start;
+        while (std::chrono::steady_clock::now() - spam_start < 1s)
+        {
+            const long long b = me.SnapshotsIn();
+            me.SendInput(KeyInput{}, Vector3{1, 0, 0}, Vector3{1, 0, 0}, true);
+            PollUntil([&] { return me.SnapshotsIn() > b; }, 5000ms);
+            next += 16ms;
+            std::this_thread::sleep_until(next);
+        }
+        const int fired = ammo_before - Me(me).ammoCount;
+        Report(ammo_before >= 20 && fired >= 3 && fired <= 10,
+               "fire rate is limited: " + std::to_string(fired) + " shots from ~60 shoot packets in 1s (ammo was " +
+                   std::to_string(ammo_before) + ")");
+
+        // 치트 키 B: 서버를 --cheats 없이 띄웠으므로 순간이동하지 않음
+        Settle(me);
+        const auto c0 = Me(me).position;
+        const int zone0 = Me(me).zoneNumber;
+        KeyInput cheat;
+        cheat.Key_B = true;
+        Send(me, cheat, Vector3{1, 0, 0}, 1);
+        const auto c1 = Me(me).position;
+        Report(std::fabs(c1.x - c0.x) < 1.f && std::fabs(c1.z - c0.z) < 1.f && Me(me).zoneNumber == zone0,
+               "cheat key B does nothing without --cheats");
     }
 
     for (auto *s : g_all)

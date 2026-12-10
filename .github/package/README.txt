@@ -9,6 +9,7 @@ veles\Veles.exe             3D 클라이언트 (Debug)
 빠른 실행 (서버 + 2D 클라이언트)
 --------------------------------
 1. server\TCPServer.exe 실행
+   - 옵션: TCPServer.exe [포트] [--cheats]  (기본 포트 9000, --cheats 는 디버그 치트 키 B/N/M 을 켬)
    - "ODBC connect failed" 가 나와도 정상입니다 (DB 없이도 게임은 진행됨)
    - Windows 방화벽 허용 창이 뜨면 허용
 2. testclient\TestClient2D.exe 실행
