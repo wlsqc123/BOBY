@@ -481,44 +481,62 @@ void LobbyMgr::DB_connect()
 
 }
 
+// 저장 프로시저는 매개변수(?)로 호출한다. 클라이언트가 보낸 이름을 SQL 문자열에 이어 붙이면
+// "a; DROP TABLE ..." 같은 이름으로 임의의 SQL 을 실행할 수 있다 (SQL 인젝션).
 void LobbyMgr::DB_update(char name[MAX_NUM_NAME], int time)
 {
-    sprintf_s(db_buf, sizeof(db_buf), "EXEC update_time %s, %d", user_id, user_time);
-    retcode = SQLExecDirect(hstmt, (SQLCHAR *)db_buf, SQL_NTS);
+    if (hstmt == nullptr)
+        return; // DB 에 연결되지 않음
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
 
-    cout << "retcode: " << retcode << endl;
+    SQLLEN name_len = SQL_NTS, time_len = 0;
+    SQLINTEGER value = time;
+    retcode = SQLPrepare(hstmt, (SQLCHAR *)"EXEC update_time ?, ?", SQL_NTS);
+    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
+    {
+        SQLBindParameter(hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, MAX_NUM_NAME, 0, name, MAX_NUM_NAME,
+                         &name_len);
+        SQLBindParameter(hstmt, 2, SQL_PARAM_INPUT, SQL_C_LONG, SQL_INTEGER, 0, 0, &value, 0, &time_len);
+        retcode = SQLExecute(hstmt);
+    }
+    if (retcode == SQL_ERROR)
+        cout << "update_time err" << endl;
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
 }
 
 int LobbyMgr::DB_get_time(char name[MAX_NUM_NAME])
 {
-    sprintf_s(db_buf, sizeof(db_buf), "EXEC select_time %s", name);
-    retcode = SQLExecDirect(hstmt, (SQLCHAR *)db_buf, SQL_NTS);
-    if (retcode == SQL_ERROR)
-    {
-        cout << "select_time err" << endl;
-    }
+    // 예전 코드는 조회한 뒤 디버그용으로 "update_time 이름, 140" 을 실행해서 로그인할 때마다
+    // 기록을 140 으로 덮어썼다. 조회만 한다.
+    dUser_time = 0;
+    if (hstmt == nullptr)
+        return 0; // DB 에 연결되지 않음
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+    SQLFreeStmt(hstmt, SQL_UNBIND);
+    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
 
-    int test = 140;
-    sprintf_s(db_buf, sizeof(db_buf), "EXEC update_time %s, %d", name, test);
-    retcode = SQLExecDirect(hstmt, (SQLCHAR *)db_buf, SQL_NTS);
-    if (retcode == SQL_ERROR)
-    {
-        cout << "update_time err" << endl;
-        cout << db_buf << endl;
-    }
-
-
+    SQLLEN name_len = SQL_NTS;
+    retcode = SQLPrepare(hstmt, (SQLCHAR *)"EXEC select_time ?", SQL_NTS);
     if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
     {
-        cout << "Get_time Success: " << endl;
-
-        retcode = SQLBindCol(hstmt, 1, SQL_C_LONG, &dUser_time, 100, &cbID);
-        retcode = SQLFetch(hstmt);
-
-        cout << "Time: " << dUser_time << endl;
+        SQLBindParameter(hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, MAX_NUM_NAME, 0, name, MAX_NUM_NAME,
+                         &name_len);
+        retcode = SQLExecute(hstmt);
     }
+    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
+    {
+        SQLBindCol(hstmt, 1, SQL_C_LONG, &dUser_time, 0, &cbID);
+        if (SQLFetch(hstmt) == SQL_SUCCESS)
+            cout << "Time: " << dUser_time << endl;
+    }
+    else
+        cout << "select_time err" << endl;
 
-
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+    SQLFreeStmt(hstmt, SQL_UNBIND);
+    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
     return dUser_time;
 }
 
