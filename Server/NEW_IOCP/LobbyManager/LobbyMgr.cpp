@@ -5,9 +5,8 @@
 #include <algorithm>
 
 LobbyMgr::LobbyMgr():
-    retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), user_id{}, db_buf{},
-    user_time(0), henv(nullptr), hdbc(nullptr), retcode(0), szUser_Name{}, dUser_time(0), dUser_level(0), ip_addr{},
-    clientaddr(), CSpacket()
+    retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), ip_addr{}, clientaddr(),
+    CSpacket()
 {
     for (int i = 0; i < MAX_USERS; ++i)
     {
@@ -25,6 +24,50 @@ LobbyMgr::LobbyMgr():
 
 LobbyMgr::~LobbyMgr()
 {
+}
+
+namespace
+{
+// DB 스레드가 넘긴 결과 콜백. IOCP 큐에 넣어 워커 스레드가 OP_DB 로 꺼내 실행한다.
+struct DbCompletion : EX_OVER
+{
+    std::function<void()> fn;
+};
+} // namespace
+
+void LobbyMgr::StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp)
+{
+    db.Start(std::move(database), [iocp](std::function<void()> fn) {
+        auto *c = new DbCompletion;
+        memset(&c->m_over, 0, sizeof(c->m_over));
+        c->m_op = OP_DB;
+        c->fn = std::move(fn);
+        if (!PostQueuedCompletionStatus(iocp, 0, 0, &c->m_over))
+            delete c; // 큐에 못 넣으면 결과를 버린다 (서버 종료 중)
+    });
+    cout << "[db] " << db.Kind() << (db.Connected() ? " connected" : " NOT connected: " + db.LastError()) << endl;
+}
+
+void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db::PlayerRecord &record)
+{
+    // 워커 스레드. 그 사이에 접속이 끊겨 슬롯을 다른 접속자가 받았으면 버린다.
+    Player &pl = arr_player[p_id];
+    if (pl.connSerial != serial || pl.m_state == PLST_FREE || pl.m_state == PLST_CLOSING)
+        return;
+    if (!ok)
+    {
+        cout << "[db] could not load " << pl.name << ": " << db.LastError() << endl;
+        return;
+    }
+    pl.dbLoaded = true;
+    pl.dbPlayCount = record.playCount;
+    pl.dbClears = record.clears;
+    pl.dbBestClear = record.bestClearSeconds;
+    if (!quietDisconnects)
+        cout << "[db] " << pl.name << (record.created ? " (new)" : "") << ": " << record.playCount << " games, "
+             << record.clears << " clears, best " << record.bestClearSeconds << " s" << endl;
+    if (pl.m_state == PLST_INLOBBY && pl.r_id >= 0)
+        broadcast_lobby(pl.r_id); // 로비 목록에 기록을 채워 다시 보낸다
 }
 
 void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
@@ -52,6 +95,14 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 
         switch (ex_over->m_op)
         {
+        case OP_DB:
+        {
+            // DB 결과 콜백 (로그인 기록 등). 로비 / 플레이어 상태는 워커 스레드에서만 고친다.
+            auto *done = static_cast<DbCompletion *>(ex_over);
+            done->fn();
+            delete done;
+            break;
+        }
         case OP_RECV:
         {
             Player &pl = arr_player[key];
@@ -341,7 +392,14 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         arr_player[p_id].r_id = r_id;
         arr_player[p_id].id = p_id;
         arr_player[p_id].ready = false;
-        DB_get_time(arr_player[p_id].name);
+        // 기록은 DB 스레드가 불러온다 (기다리지 않는다). 오면 on_player_loaded 가 로비에 채워 다시 알린다.
+        {
+            const unsigned int serial = arr_player[p_id].connSerial;
+            if (!db.LoadPlayer(arr_player[p_id].name, [this, p_id, serial](bool ok, const db::PlayerRecord &r) {
+                    on_player_loaded(p_id, serial, ok, r);
+                }))
+                cout << "[db] queue full, record not loaded for " << arr_player[p_id].name << endl;
+        }
 
         LOBBY_PLAYER_INFO info;
         CopyName(info.name, arr_player[p_id].name);
@@ -429,6 +487,9 @@ int LobbyMgr::get_new_player_id(SOCKET p_socket)
             pl.m_recv_over.m_op = OP_RECV;
             pl.m_recv_ring.Reset();
             pl.name[0] = 0;
+            ++pl.connSerial;
+            pl.dbLoaded = false;
+            pl.dbPlayCount = pl.dbClears = pl.dbBestClear = 0;
             pl.r_id = -1;
             pl.ready = false;
             pl.wp_type = WeaponRifle;
@@ -484,7 +545,14 @@ void LobbyMgr::leave_room(int p_id, PL_STATE previous)
     }
     else if (previous == PLST_INGAME)
     {
-        // 게임에서 나감: 게임에서 빼고, 아무도 안 남았으면 방을 비워 다시 쓸 수 있게 한다
+        // 게임에서 나감: 결과를 DB 에 저장하고 (기다리지 않음), 게임에서 뺀다. 아무도 안 남았으면 방을 비운다
+        {
+            db::SessionResult result;
+            result.name = arr_player[p_id].name;
+            arr_game[r_id].SessionInfo(result.playSeconds, result.cleared, result.clearSeconds);
+            if (!db.SaveSession(result))
+                cout << "[db] queue full, result not saved for " << result.name << endl;
+        }
         const int remaining = arr_game[r_id].RemovePlayer(p_id);
         cout << "room " << r_id << ": player " << p_id << " left the game, " << remaining << " remaining" << endl;
         if (remaining == 0)
@@ -512,6 +580,11 @@ sc_lobby_packet LobbyMgr::get_packet(int r_id)
             break;
         CopyName(packet.infos[slot].name, au.name);
         packet.infos[slot].isReady = au.ready;
+        const Player &pl = arr_player[au.id];
+        packet.infos[slot].recordLoaded = pl.dbLoaded;
+        packet.infos[slot].playCount = pl.dbPlayCount;
+        packet.infos[slot].clears = pl.dbClears;
+        packet.infos[slot].bestClearSeconds = pl.dbBestClear;
         ++slot;
     }
 
@@ -545,15 +618,32 @@ void LobbyMgr::Update(int thread_index, int thread_count)
                            running);
         if (thread_index == 0)
         {
-            g_stats.MaybeReport([this] {
-                int users = 0;
-                for (auto &pl : arr_player)
-                {
-                    lock_guard<mutex> gl{pl.m_slock};
-                    users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
-                }
-                return users;
-            });
+            g_stats.MaybeReport(
+                [this] {
+                    int users = 0;
+                    for (auto &pl : arr_player)
+                    {
+                        lock_guard<mutex> gl{pl.m_slock};
+                        users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
+                    }
+                    return users;
+                },
+                [this] {
+                    ServerStats::DbSample d;
+                    d.kind = db.Kind();
+                    d.queued = db.Queued();
+                    d.done = db.Done();
+                    d.failed = db.Failed();
+                    d.dropped = db.Dropped();
+                    std::vector<double> lat = db.TakeLatencies();
+                    if (!lat.empty())
+                    {
+                        std::sort(lat.begin(), lat.end());
+                        d.latencyP99 = lat[(std::min)(lat.size() - 1, static_cast<size_t>(lat.size() * 0.99))];
+                        d.latencyMax = lat.back();
+                    }
+                    return d;
+                });
         }
 
         next += kTick;
@@ -564,102 +654,6 @@ void LobbyMgr::Update(int thread_index, int thread_count)
     }
 }
 
-void LobbyMgr::DB_connect()
-{
-    // Allocate environment handle  
-    retcode = SQLAllocHandle(SQL_HANDLE_ENV, nullptr, &henv);
-
-    // Set the ODBC version environment attribute  
-    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-    {
-        retcode = SQLSetEnvAttr(henv, SQL_ATTR_ODBC_VERSION, (void *)SQL_OV_ODBC3, 0);
-
-        // Allocate connection handle  
-        if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-        {
-            retcode = SQLAllocHandle(SQL_HANDLE_DBC, henv, &hdbc);
-
-            // Set login timeout to 5 seconds  
-            if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-            {
-                SQLSetConnectAttr(hdbc, SQL_LOGIN_TIMEOUT, (SQLPOINTER)5, 0);
-
-                // Connect to data source  
-                retcode = SQLConnect(hdbc, (SQLCHAR *)"veles_db_odbc", SQL_NTS, nullptr, 0, nullptr, 0);
-
-                // Allocate statement handle  
-                if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-                {
-                    retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
-
-                    cout << "ODBC connect success " << endl;
-                }
-                else
-                    cout << "ODBC connect failed " << endl;
-            }
-        }
-    }
-
-}
-
-// 저장 프로시저는 매개변수(?)로 호출한다. 클라이언트가 보낸 이름을 SQL 문자열에 이어 붙이면
-// "a; DROP TABLE ..." 같은 이름으로 임의의 SQL 을 실행할 수 있다 (SQL 인젝션).
-void LobbyMgr::DB_update(char name[MAX_NUM_NAME], int time)
-{
-    if (hstmt == nullptr)
-        return; // DB 에 연결되지 않음
-    SQLFreeStmt(hstmt, SQL_CLOSE);
-    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
-
-    SQLLEN name_len = SQL_NTS, time_len = 0;
-    SQLINTEGER value = time;
-    retcode = SQLPrepare(hstmt, (SQLCHAR *)"EXEC update_time ?, ?", SQL_NTS);
-    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-    {
-        SQLBindParameter(hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, MAX_NUM_NAME, 0, name, MAX_NUM_NAME,
-                         &name_len);
-        SQLBindParameter(hstmt, 2, SQL_PARAM_INPUT, SQL_C_LONG, SQL_INTEGER, 0, 0, &value, 0, &time_len);
-        retcode = SQLExecute(hstmt);
-    }
-    if (retcode == SQL_ERROR)
-        cout << "update_time err" << endl;
-    SQLFreeStmt(hstmt, SQL_CLOSE);
-    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
-}
-
-int LobbyMgr::DB_get_time(char name[MAX_NUM_NAME])
-{
-    // 예전 코드는 조회한 뒤 디버그용으로 "update_time 이름, 140" 을 실행해서 로그인할 때마다
-    // 기록을 140 으로 덮어썼다. 조회만 한다.
-    dUser_time = 0;
-    if (hstmt == nullptr)
-        return 0; // DB 에 연결되지 않음
-    SQLFreeStmt(hstmt, SQL_CLOSE);
-    SQLFreeStmt(hstmt, SQL_UNBIND);
-    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
-
-    SQLLEN name_len = SQL_NTS;
-    retcode = SQLPrepare(hstmt, (SQLCHAR *)"EXEC select_time ?", SQL_NTS);
-    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-    {
-        SQLBindParameter(hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, MAX_NUM_NAME, 0, name, MAX_NUM_NAME,
-                         &name_len);
-        retcode = SQLExecute(hstmt);
-    }
-    if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO)
-    {
-        SQLBindCol(hstmt, 1, SQL_C_LONG, &dUser_time, 0, &cbID);
-        if (SQLFetch(hstmt) == SQL_SUCCESS)
-            cout << "Time: " << dUser_time << endl;
-    }
-    else
-        cout << "select_time err" << endl;
-
-    SQLFreeStmt(hstmt, SQL_CLOSE);
-    SQLFreeStmt(hstmt, SQL_UNBIND);
-    SQLFreeStmt(hstmt, SQL_RESET_PARAMS);
-    return dUser_time;
-}
 
 void LobbyMgr::err_quit(char *msg)
 {

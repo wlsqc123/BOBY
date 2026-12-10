@@ -477,6 +477,15 @@ int GameMgr::RemovePlayer(int globalId)
     return remaining;
 }
 
+void GameMgr::SessionInfo(int &playSeconds, bool &cleared, int &clearSeconds) const
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    const auto until = isEnding ? endTime : chrono::system_clock::now();
+    playSeconds = static_cast<int>(chrono::duration_cast<chrono::seconds>(until - startTime).count());
+    cleared = isEnding;
+    clearSeconds = isEnding ? playSeconds : 0;
+}
+
 void GameMgr::EndGame()
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);

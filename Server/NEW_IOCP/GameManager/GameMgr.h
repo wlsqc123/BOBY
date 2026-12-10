@@ -107,6 +107,8 @@ public:
     int RemovePlayer(int globalId);
     // 모두 나간 방을 멈춘다 (AI 스레드가 더 이상 Update 하지 않음). 다음 InitGame 으로 다시 쓴다.
     void EndGame();
+    // DB 저장용: 게임 시작부터 지금까지(끝났으면 끝날 때까지)의 시간, 보스를 잡았는지, 클리어 시간
+    void SessionInfo(int &playSeconds, bool &cleared, int &clearSeconds) const;
 
     // AI 스레드가 60Hz 로 부른다: 게임을 한 틱 진행하고, 2틱마다 (30Hz) 스냅샷을 만든다.
     // 보낼 패킷을 (전체 플레이어 번호, 바이트) 로 돌려준다. 보내는 것은 부른 쪽이 방 락 밖에서 한다.

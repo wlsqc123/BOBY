@@ -44,8 +44,21 @@ public:
 
     int tickThreads = 1; // 리포트에 함께 적는다
 
+    // DB 계측 (0번 틱 스레드가 리포트 직전에 채운다)
+    struct DbSample
+    {
+        const char *kind = "none";
+        long long queued = 0, done = 0, failed = 0, dropped = 0;
+        double latencyP99 = 0, latencyMax = 0;
+    };
+
     // 0번 틱 스레드가 1초마다 부른다. users 는 접속 중인 플레이어 수 (부른 쪽이 센다)
     template <class CountUsers> void MaybeReport(CountUsers count_users)
+    {
+        MaybeReport(count_users, [] { return DbSample(); });
+    }
+
+    template <class CountUsers, class SampleDb> void MaybeReport(CountUsers count_users, SampleDb sample_db)
     {
         const auto now = std::chrono::steady_clock::now();
         if (!started_)
@@ -76,6 +89,9 @@ public:
         s.packetsOut = Rate(packetsOut, prevPacketsOut_, secs);
         s.kbOut = Rate(bytesOut, prevBytesOut_, secs) / 1024.0;
         s.pending = sendsPending.load();
+        s.db = sample_db();
+        s.dbDonePerSec = (s.db.done - prevDbDone_) / secs;
+        prevDbDone_ = s.db.done;
         WriteCsv(s);
 
         // 콘솔: reportSeconds 마다, 그 사이의 최댓값을 함께
@@ -86,10 +102,12 @@ public:
         {
             std::printf("[stats] t=%.0fs users %d rooms %d (%d tick threads) | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
                         "max %.2f, over 16.7ms: %lld) | in %.0f pkt/s %.1f KB/s | out %.0f pkt/s %.1f KB/s | "
-                        "send pending %lld, failed %lld | accepted %lld, disconnected %lld, full %lld\n",
+                        "send pending %lld, failed %lld | accepted %lld, disconnected %lld, full %lld | db %s queue %lld, "
+                        "%.0f jobs/s, p99 %.1f ms, max %.1f ms, failed %lld, dropped %lld\n",
                         s.time, s.users, s.rooms, tickThreads, s.tickAvg, s.tickP99, s.tickMax, worst_.tickP99, worst_.tickMax,
                         worst_.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut, s.pending, sendFailures.load(),
-                        accepts.load(), disconnects.load(), rejectedFull.load());
+                        accepts.load(), disconnects.load(), rejectedFull.load(), s.db.kind, s.db.queued, s.dbDonePerSec,
+                        s.db.latencyP99, s.db.latencyMax, s.db.failed, s.db.dropped);
             std::fflush(stdout);
             secondsSinceReport_ = 0;
             worst_ = Snapshot();
@@ -107,6 +125,8 @@ private:
         long long overruns = 0;
         double packetsIn = 0, kbIn = 0, packetsOut = 0, kbOut = 0;
         long long pending = 0;
+        DbSample db;
+        double dbDonePerSec = 0;
     };
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
@@ -150,7 +170,8 @@ private:
             return;
         }
         std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
-                           "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects\n");
+                           "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
+                           "db_failed,db_dropped\n");
         std::fflush(csv_);
     }
 
@@ -162,10 +183,12 @@ private:
         const long long unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
-        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld\n", unix_ms, s.time,
+        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld\n",
+                     unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
-                     s.pending, sendFailures.load(), accepts.load(), disconnects.load());
+                     s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
+                     s.db.latencyP99, s.db.failed, s.db.dropped);
         std::fflush(csv_);
     }
 
@@ -175,6 +198,7 @@ private:
     int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;
     std::chrono::steady_clock::time_point start_, lastSecond_;
+    long long prevDbDone_ = 0;
     long long prevPacketsIn_ = 0, prevBytesIn_ = 0, prevPacketsOut_ = 0, prevBytesOut_ = 0;
     int secondsSinceReport_ = 0;
     Snapshot worst_;

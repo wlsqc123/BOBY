@@ -130,6 +130,14 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
+      # DB: 느린 DB(쿼리마다 300ms)에서도 로그인이 기다리지 않는지, 기록이 저장되는지. LocalDB 가 있으면 실제 SQL Server 로도
+      - name: DB test (async DB thread, SQL Server LocalDB if available)
+        id: dbtest
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-db-test.ps1
+
       # 동접 부하 테스트: Release 서버에 봇 400개 (방 100개) 를 60초 동안 붙인다.
       # 서버는 [stats] 줄(틱 시간, 송수신량)과 CSV, 봇은 스냅샷 속도 / 간격 / 입력 지연을 남긴다.
       # 같은 러너에서 서버와 봇이 CPU 를 나눠 쓰므로 절대 성능이 아니라 변경 전후 비교용이다.
@@ -216,6 +224,7 @@ jobs:
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
+            'DbTest'       = '${{ steps.dbtest.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
             'Stress1Thread' = '${{ steps.stress_single.outcome }}'
           }

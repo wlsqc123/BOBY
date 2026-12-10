@@ -74,7 +74,7 @@ enum Monster { MAGMA, GOLEM, OGRE };
 
 enum STATIC_OBJECT { CHEST, DOOR, LEVER, STONE, MUD, ROCKS };
 
-enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT };
+enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT, OP_DB }; // OP_DB: DB 스레드가 넘긴 결과 콜백 (LobbyMgr)
 
 // 슬롯 상태. CLOSING: 소켓은 닫았지만 걸려 있던 수신의 완료 통지를 아직 받지 못한 상태.
 // 그 통지까지 받아야 FREE 로 돌려서, 이전 연결의 늦은 통지가 새 접속자에게 가지 않게 한다.
@@ -157,6 +157,12 @@ struct Player
     float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
     float shotBudget = 1.f;                                // 쏠 수 있는 탄 수 (공격 간격마다 1 씩 쌓임, 최대 2)
     unsigned int lastInputSeq = 0;                         // 마지막으로 반영한 입력 번호 (스냅샷으로 돌려줌)
+
+    // 접속 번호: 슬롯을 새 접속자가 받을 때마다 늘린다. DB 결과처럼 늦게 오는 응답이 같은 접속의 것인지 확인한다
+    unsigned int connSerial = 0;
+    // DB 기록 (로그인 때 비동기로 불러옴)
+    bool dbLoaded = false;
+    int dbPlayCount = 0, dbClears = 0, dbBestClear = 0;
 
     BoundingOrientedBox OOBB;
 };

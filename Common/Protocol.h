@@ -314,6 +314,11 @@ struct lobby_info
 {
     char name[MAX_NUM_NAME];
     bool isReady;
+    // DB 에 저장된 이 플레이어의 기록 (로그인 때 DB 스레드가 불러오면 채워서 다시 보낸다. 아직이면 recordLoaded = false)
+    bool recordLoaded;
+    int playCount;
+    int clears;
+    int bestClearSeconds; // 0: 기록 없음
 };
 
 struct sc_lobby_packet

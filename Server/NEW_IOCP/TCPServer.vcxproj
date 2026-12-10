@@ -172,6 +172,9 @@
         <ClInclude Include="..\..\Common\GameState.h"/>
         <ClInclude Include="..\..\Common\GameBalance.h"/>
         <ClInclude Include="ServerStats.h"/>
+        <ClInclude Include="DB\Database.h"/>
+        <ClInclude Include="DB\DBWorker.h"/>
+        <ClInclude Include="DB\OdbcDatabase.h"/>
         <ClInclude Include="stdafx.h"/>
         <ClInclude Include="_pack.h"/>
     </ItemGroup>

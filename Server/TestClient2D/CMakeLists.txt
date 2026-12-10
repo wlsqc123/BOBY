@@ -26,6 +26,11 @@ if(WIN32)
     target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
 
+    # DB 통합 테스트: 기록 저장 / 불러오기, 느린 DB 에서도 로그인이 기다리지 않는지
+    add_executable(ServerDbTest Tests/ServerDbTest.cpp)
+    target_include_directories(ServerDbTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerDbTest PRIVATE ws2_32)
+
     # 동접 부하 테스트: 봇 수백 개로 실제 서버(Release)에 접속해 스냅샷 속도, 간격, 입력 지연을 잰다
     add_executable(LoadTest Tests/LoadTest.cpp)
     target_include_directories(LoadTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -40,6 +45,12 @@ else()
     target_link_libraries(GameSessionTest PRIVATE Threads::Threads)
     target_compile_options(GameSessionTest PRIVATE -UNDEBUG) # assert 사용
     add_test(NAME GameSessionTest COMMAND GameSessionTest)
+
+    # 서버 DB 스레드 (Server/NEW_IOCP/DB): 비동기 처리, 순서, 재연결, 큐 한도
+    add_executable(DBWorkerTest ../NEW_IOCP/DB/Tests/DBWorkerTest.cpp)
+    target_link_libraries(DBWorkerTest PRIVATE Threads::Threads)
+    target_compile_options(DBWorkerTest PRIVATE -UNDEBUG)
+    add_test(NAME DBWorkerTest COMMAND DBWorkerTest)
 
     # 부하 테스트 도구 (서버가 필요해서 ctest 에는 넣지 않고 빌드만 확인)
     add_executable(LoadTest Tests/LoadTest.cpp)

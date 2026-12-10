@@ -14,6 +14,10 @@ veles\Veles.exe             3D 클라이언트 (Debug)
      기본 포트 9000. --cheats 는 디버그 치트 키 B/N/M 을 켬.
      5초마다 "[stats]" 줄로 접속자, 방, 틱 시간(평균 / p99 / 최대), 송수신량을 출력합니다.
      --stats 를 주면 1초마다 CSV 로 기록합니다. --quiet 는 접속 종료 로그를 끕니다 (부하 테스트용).
+   - DB: --db memory (기본, 서버를 끄면 사라짐) 또는 --db "odbc:<연결 문자열>" (SQL Server / MySQL, 테이블은 자동 생성)
+     예) --db "odbc:Driver={ODBC Driver 17 for SQL Server};Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;"
+     DB 는 전용 스레드가 처리하므로 느려도 게임이 멈추지 않습니다 (--db-latency-ms 300 으로 확인 가능).
+     로비에 플레이어별 기록(게임 수, 클리어 수, 최고 기록)이 표시됩니다.
    - "ODBC connect failed" 가 나와도 정상입니다 (DB 없이도 게임은 진행됨)
    - Windows 방화벽 허용 창이 뜨면 허용
 2. testclient\TestClient2D.exe 실행

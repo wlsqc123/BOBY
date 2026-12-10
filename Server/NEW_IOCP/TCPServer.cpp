@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "LobbyManager/LobbyMgr.h"
+#include "DB/OdbcDatabase.h"
 #include "iostream"
 #include <MSWSock.h>
 #include <timeapi.h>
@@ -34,9 +35,14 @@ int main(int argc, char *argv[])
     //  --stats-interval : 콘솔에 "[stats]" 줄을 찍는 간격(초). 기본 5
     //  --quiet          : 접속 종료마다 찍는 줄을 끈다 (부하 테스트용)
     //  --tick-threads N : 방 갱신(게임 로직 + 스냅샷)을 나눠 맡을 스레드 수. 기본: CPU 코어 수 - 1 (1~8)
+    //  --db memory      : 기록을 서버 메모리에 둔다 (기본. 서버를 끄면 사라짐)
+    //  --db "odbc:<연결 문자열>" : 실제 DB (SQL Server / MySQL). 테이블이 없으면 만든다
+    //  --db-latency-ms N: memory DB 가 쿼리마다 N ms 걸리게 한다 (느린 DB 에서도 게임이 멈추지 않는지 확인용)
     int port = SERVERPORT;
     const unsigned cores = thread::hardware_concurrency();
     int tick_threads = (std::max)(1, (std::min)(8, static_cast<int>(cores) - 1));
+    std::string db_spec = "memory";
+    int db_latency_ms = 0;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -49,13 +55,17 @@ int main(int argc, char *argv[])
             g_stats.reportSeconds = (std::max)(1, atoi(argv[++i]));
         else if (arg == "--quiet")
             lobby_mgr.quietDisconnects = true;
+        else if (arg == "--db" && has_value)
+            db_spec = argv[++i];
+        else if (arg == "--db-latency-ms" && has_value)
+            db_latency_ms = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--tick-threads" && has_value)
             tick_threads = (std::max)(1, (std::min)(64, atoi(argv[++i])));
         else
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -121,8 +131,15 @@ int main(int argc, char *argv[])
         }
     }
 
-    // Connect to DB
-    lobby_mgr.DB_connect();
+    // DB: 전용 스레드 하나. 결과는 IOCP 큐로 워커 스레드에 돌아온다
+    if (db_spec.compare(0, 5, "odbc:") == 0)
+        lobby_mgr.StartDB(std::unique_ptr<db::IDatabase>(new db::OdbcDatabase(db_spec.substr(5))), h_iocp);
+    else
+    {
+        lobby_mgr.StartDB(std::unique_ptr<db::IDatabase>(new db::MemoryDatabase(db_latency_ms)), h_iocp);
+        if (db_latency_ms > 0)
+            cout << "[db] memory DB with " << db_latency_ms << " ms per query" << endl;
+    }
 
     vector<thread> worker_threads;
     for (int i = 0; i < 1; ++i)

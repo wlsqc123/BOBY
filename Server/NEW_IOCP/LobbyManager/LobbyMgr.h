@@ -1,6 +1,6 @@
 #pragma once
 #include "../GameManager/GameMgr.h"
-#include <sqlext.h>
+#include "../DB/DBWorker.h"
 
 #define SERVERIP	"127.0.0.1"
 #define SERVERPORT	9000
@@ -27,27 +27,11 @@ private:
 
     vector<int> g_list;
 
-    //DB
-private:
-    char user_id[MAX_NUM_NAME];
-    char db_buf[100];
-    int user_time;
-
-    // Connect to DB
-    SQLHENV henv;
-    SQLHDBC hdbc;
-    SQLHSTMT hstmt = nullptr;
-    SQLRETURN retcode;
-
-    SQLWCHAR szUser_Name[MAX_NUM_NAME];
-    SQLINTEGER dUser_time, dUser_level;
-
-    SQLLEN cbID = 0;
-
-    SQLCHAR *OutConnStr = static_cast<SQLCHAR *>(malloc(255));
-    SQLSMALLINT *OutConnStrLen = static_cast<SQLSMALLINT *>(malloc(255));
-
 public:
+    // DB: 전용 스레드 하나가 처리하고 결과는 IOCP 큐(OP_DB)로 워커 스레드에 돌려준다 (DB/DBWorker.h)
+    db::DBWorker db;
+    void StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp);
+
     LobbyMgr();
     ~LobbyMgr();
 
@@ -81,6 +65,7 @@ public:
     sc_lobby_packet get_packet(int r_id);
     void broadcast_lobby(int r_id);                  // 방의 로비 상태를 방 안 모두에게 보낸다
     void leave_room(int p_id, PL_STATE previous);    // 접속이 끊긴 플레이어를 로비 / 게임에서 뺀다
+    void on_player_loaded(int p_id, unsigned int serial, bool ok, const db::PlayerRecord &record); // 워커 스레드
 
     void Update(int thread_index = 0, int thread_count = 1); // 틱 스레드 하나 (방을 thread_count 개로 나눠 맡음)
 
@@ -88,7 +73,4 @@ public:
     bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)
 
 public:
-    void DB_connect();
-    void DB_update(char name[MAX_NUM_NAME], int time);
-    int DB_get_time(char name[MAX_NUM_NAME]);
 };

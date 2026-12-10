@@ -735,9 +735,22 @@ void DrawLobby(HDC dc, const View &v)
         const auto &lobby = g_me->Lobby();
         for (int i = 0; i < MAX_NUM_PLAYER; ++i)
         {
-            std::wstring name = ToWide(lobby.infos[i].name, MAX_NUM_NAME);
-            Text(dc, x, y, kPlayerColors[i], L"slot %d : %-16ls %ls", i, name.empty() ? L"(empty)" : name.c_str(),
-                 lobby.infos[i].isReady ? L"READY" : L"");
+            const lobby_info &info = lobby.infos[i];
+            std::wstring name = ToWide(info.name, MAX_NUM_NAME);
+            // DB 기록: 로그인하면 서버의 DB 스레드가 불러와 로비 패킷을 다시 보낸다
+            wchar_t record[96] = L"";
+            if (!name.empty())
+            {
+                if (!info.recordLoaded)
+                    std::swprintf(record, 96, L"(loading record...)");
+                else if (info.bestClearSeconds > 0)
+                    std::swprintf(record, 96, L"%d games, %d clears, best %d s", info.playCount, info.clears,
+                                  info.bestClearSeconds);
+                else
+                    std::swprintf(record, 96, L"%d games, no clear yet", info.playCount);
+            }
+            Text(dc, x, y, kPlayerColors[i], L"slot %d : %-16ls %-6ls %ls", i, name.empty() ? L"(empty)" : name.c_str(),
+                 info.isReady ? L"READY" : L"", record);
             y += 20;
         }
     }
