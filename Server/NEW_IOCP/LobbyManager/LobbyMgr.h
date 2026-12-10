@@ -84,7 +84,8 @@ public:
 
     void Update();
 
-    array<GameMgr, 100> arr_game;
+    array<GameMgr, MAX_ROOM> arr_game;
+    bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)
 
 public:
     void DB_connect();

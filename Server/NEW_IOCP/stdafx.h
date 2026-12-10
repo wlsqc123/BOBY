@@ -21,6 +21,7 @@
 #include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
 #include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)
 #include "../../Common/GameBalance.h"     // 데미지, 속도, 감지 범위 같은 게임 수치
+#include "ServerStats.h"                   // 동접 / 부하 측정용 카운터와 틱 시간
 
 #include <tchar.h>
 
@@ -28,8 +29,8 @@
 #pragma comment(lib, "MSWSock.lib")
 
 constexpr int MAX_AMMO = 0;
-constexpr int MAX_USERS = 400;
-constexpr int MAX_ROOM = 100;
+constexpr int MAX_USERS = 1000; // 동시 접속 상한 (부하 테스트용으로 400 -> 1000)
+constexpr int MAX_ROOM = 250;   // 방 상한 (4명씩, MAX_USERS / 4)
 
 constexpr float PLAYER_SPEED = 10;
 

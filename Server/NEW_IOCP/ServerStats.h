@@ -1,0 +1,162 @@
+#pragma once
+
+// 서버 계측 (동접 / 부하 테스트용)
+//
+//  - 카운터: IOCP 워커와 AI 스레드가 함께 올리므로 atomic.
+//  - 틱 시간: AI 스레드만 기록하고, AI 스레드가 주기적으로 요약을 출력한다 (콘솔 한 줄 + CSV 한 줄).
+//
+// 콘솔 줄은 "[stats] ..." 로 시작한다. CI 스크립트가 이 줄을 모아 결과에 남긴다.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+class ServerStats
+{
+public:
+    // ---- 워커 / AI 스레드가 올리는 카운터
+    std::atomic<long long> packetsIn{0}, bytesIn{0};
+    std::atomic<long long> packetsOut{0}, bytesOut{0};
+    std::atomic<long long> sendFailures{0};
+    std::atomic<long long> sendsPending{0}; // WSASend 를 걸고 아직 완료 통지가 오지 않은 수 (= 살아 있는 송신 버퍼)
+    std::atomic<long long> accepts{0}, disconnects{0}, rejectedFull{0};
+
+    // ---- 설정 (main 에서 스레드를 만들기 전에)
+    int reportSeconds = 5;   // 콘솔 출력 간격
+    std::string csvPath;     // 비어 있지 않으면 1초마다 한 줄씩
+
+    // AI 스레드: 틱 하나의 처리 시간
+    void RecordTick(double ms, int running_rooms)
+    {
+        tickMs_.push_back(ms);
+        runningRooms_ = running_rooms;
+    }
+
+    // AI 스레드: 1초마다 부른다. users 는 접속 중인 플레이어 수 (부른 쪽이 센다)
+    template <class CountUsers> void MaybeReport(CountUsers count_users)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (!started_)
+        {
+            started_ = true;
+            start_ = lastSecond_ = now;
+            OpenCsv();
+            return;
+        }
+        if (now - lastSecond_ < std::chrono::seconds(1))
+            return;
+        const double secs = std::chrono::duration<double>(now - lastSecond_).count();
+        lastSecond_ = now;
+
+        Snapshot s;
+        s.time = std::chrono::duration<double>(now - start_).count();
+        s.users = count_users();
+        s.rooms = runningRooms_;
+        Summarize(tickMs_, s);
+        tickMs_.clear();
+        s.packetsIn = Rate(packetsIn, prevPacketsIn_, secs);
+        s.kbIn = Rate(bytesIn, prevBytesIn_, secs) / 1024.0;
+        s.packetsOut = Rate(packetsOut, prevPacketsOut_, secs);
+        s.kbOut = Rate(bytesOut, prevBytesOut_, secs) / 1024.0;
+        s.pending = sendsPending.load();
+        WriteCsv(s);
+
+        // 콘솔: reportSeconds 마다, 그 사이의 최댓값을 함께
+        worst_.tickMax = (std::max)(worst_.tickMax, s.tickMax);
+        worst_.tickP99 = (std::max)(worst_.tickP99, s.tickP99);
+        worst_.overruns += s.overruns;
+        if (++secondsSinceReport_ >= reportSeconds)
+        {
+            std::printf("[stats] t=%.0fs users %d rooms %d | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
+                        "max %.2f, over 16.7ms: %lld) | in %.0f pkt/s %.1f KB/s | out %.0f pkt/s %.1f KB/s | "
+                        "send pending %lld, failed %lld | accepted %lld, disconnected %lld, full %lld\n",
+                        s.time, s.users, s.rooms, s.tickAvg, s.tickP99, s.tickMax, worst_.tickP99, worst_.tickMax,
+                        worst_.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut, s.pending, sendFailures.load(),
+                        accepts.load(), disconnects.load(), rejectedFull.load());
+            std::fflush(stdout);
+            secondsSinceReport_ = 0;
+            worst_ = Snapshot();
+        }
+    }
+
+    static constexpr double kTickBudgetMs = 1000.0 / 60.0;
+
+private:
+    struct Snapshot
+    {
+        double time = 0;
+        int users = 0, rooms = 0;
+        double tickAvg = 0, tickP99 = 0, tickMax = 0;
+        long long overruns = 0;
+        double packetsIn = 0, kbIn = 0, packetsOut = 0, kbOut = 0;
+        long long pending = 0;
+    };
+
+    static void Summarize(std::vector<double> &ticks, Snapshot &s)
+    {
+        if (ticks.empty())
+            return;
+        double sum = 0;
+        for (double t : ticks)
+        {
+            sum += t;
+            s.tickMax = (std::max)(s.tickMax, t);
+            s.overruns += t > kTickBudgetMs ? 1 : 0;
+        }
+        s.tickAvg = sum / ticks.size();
+        std::sort(ticks.begin(), ticks.end());
+        s.tickP99 = ticks[(std::min)(ticks.size() - 1, static_cast<size_t>(ticks.size() * 0.99))];
+    }
+
+    static double Rate(const std::atomic<long long> &now, long long &prev, double secs)
+    {
+        const long long v = now.load();
+        const double r = (v - prev) / secs;
+        prev = v;
+        return r;
+    }
+
+    void OpenCsv()
+    {
+        if (csvPath.empty())
+            return;
+#ifdef _MSC_VER
+        if (fopen_s(&csv_, csvPath.c_str(), "w") != 0)
+            csv_ = nullptr;
+#else
+        csv_ = std::fopen(csvPath.c_str(), "w");
+#endif
+        if (!csv_)
+        {
+            std::printf("[stats] cannot write %s\n", csvPath.c_str());
+            return;
+        }
+        std::fprintf(csv_, "time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
+                           "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects\n");
+        std::fflush(csv_);
+    }
+
+    void WriteCsv(const Snapshot &s)
+    {
+        if (!csv_)
+            return;
+        std::fprintf(csv_, "%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld\n", s.time, s.users,
+                     s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
+                     s.pending, sendFailures.load(), accepts.load(), disconnects.load());
+        std::fflush(csv_);
+    }
+
+    std::vector<double> tickMs_;
+    int runningRooms_ = 0;
+    bool started_ = false;
+    std::chrono::steady_clock::time_point start_, lastSecond_;
+    long long prevPacketsIn_ = 0, prevBytesIn_ = 0, prevPacketsOut_ = 0, prevBytesOut_ = 0;
+    int secondsSinceReport_ = 0;
+    Snapshot worst_;
+    FILE *csv_ = nullptr;
+};
+
+extern ServerStats g_stats;

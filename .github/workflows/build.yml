@@ -40,6 +40,18 @@ jobs:
           ./.github/scripts/report-build.ps1 -Name Server -Log build-server.log -ExitCode $code
           exit $code
 
+      # 부하 테스트와 배포용: 최적화된 Release 빌드 (정적 CRT /MT). 기능 테스트는 위의 Debug 빌드로 한다.
+      - name: Server (TCPServer, Release x64, static CRT)
+        id: server_release
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:_CL_ = '/MT'
+          msbuild Server/NEW_IOCP/TCPServer.vcxproj /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 2>&1 | Tee-Object build-server-release.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name 'Server Release' -Log build-server-release.log -ExitCode $code
+          exit $code
+
       # Veles 는 VS2019 툴셋(v142)으로 되어 있으나 러너에는 VS2022(v143)만 있어서 툴셋만 바꿔 빌드한다.
       - name: Veles 3D client (Debug x64)
         id: veles
@@ -70,14 +82,15 @@ jobs:
         shell: pwsh
         run: |
           $pkg = 'package/BOBY-windows-x64'
-          New-Item -ItemType Directory -Force "$pkg/server", "$pkg/testclient", "$pkg/veles", "$pkg/Map" | Out-Null
+          New-Item -ItemType Directory -Force "$pkg/server", "$pkg/server-debug", "$pkg/testclient", "$pkg/veles", "$pkg/Map" | Out-Null
           function Copy-Built($pattern, $from, $to) {
             $f = Get-ChildItem -Path $from -Recurse -Filter $pattern -ErrorAction SilentlyContinue |
                  Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($f) { Copy-Item $f.FullName $to; Write-Output "packaged $($f.FullName)" }
             else { Write-Output "::warning title=Package::$pattern not found under $from" }
           }
-          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP' "$pkg/server"
+          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Release' "$pkg/server"
+          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Debug' "$pkg/server-debug"
           # 서버, 2D 클라이언트가 같이 읽는 맵 (실행 파일 기준 ../Map/ 에서 찾음)
           Copy-Item 'Common/Map/boby_map.json', 'Common/Map/map1.raw' "$pkg/Map"
           Copy-Built 'TestClient2D.exe' 'build-testclient' "$pkg/testclient"
@@ -92,7 +105,7 @@ jobs:
         if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test ServerSmokeTest.exe -Port 47900 -Title 'Smoke test'
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerSmokeTest.exe -Port 47900 -Title 'Smoke test' -ServerDir server-debug
 
       # 새로 띄운 서버로 접속 / 로비 / 방 수명 주기를 확인한다 (로비 이탈, 두 방 동시 진행, 게임 중 이탈, 방 재사용)
       - name: Server lifecycle test (fresh TCPServer.exe)
@@ -100,7 +113,7 @@ jobs:
         if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test'
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -113,7 +126,7 @@ jobs:
       # Actions artifact 와 별도로, 같은 zip 을 Draft(비공개) 릴리스 "CI build (latest)" 에 첨부한다.
       # Draft 는 저장소 관리자만 볼 수 있고, 매 push 마다 이전 Draft 를 지우고 새로 만든다.
       - name: Attach to draft release
-        if: github.event_name == 'push' && steps.server.outcome == 'success' && steps.testclient.outcome == 'success' && steps.smoke.outcome == 'success' && steps.lifecycle.outcome == 'success'
+        if: github.event_name == 'push' && steps.server.outcome == 'success' && steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success' && steps.smoke.outcome == 'success' && steps.lifecycle.outcome == 'success'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -132,6 +145,7 @@ jobs:
         run: |
           $results = [ordered]@{
             'Server'       = '${{ steps.server.outcome }}'
+            'ServerRelease' = '${{ steps.server_release.outcome }}'
             'Veles'        = '${{ steps.veles.outcome }}'
             'TestClient2D' = '${{ steps.testclient.outcome }}'
             'SmokeTest'    = '${{ steps.smoke.outcome }}'

@@ -3,17 +3,21 @@
 param(
     [Parameter(Mandatory = $true)][string]$Test,   # 테스트 실행 파일 이름 (예: ServerSmokeTest.exe)
     [Parameter(Mandatory = $true)][int]$Port,      # 러너에서 9000 번은 다른 프로그램이 쓸 수 있어서 따로 지정
-    [Parameter(Mandatory = $true)][string]${Title}
+    [Parameter(Mandatory = $true)][string]${Title},
+    [string]$ServerDir = 'server',                # package 안의 서버 폴더 (server: Release, server-debug: Debug)
+    [string]$ServerArgs = '',                     # 서버에 더 넘길 인자 (예: --stats stats.csv --quiet)
+    [string]$TestArgs = ''                        # 테스트 프로그램에 더 넘길 인자
 )
 
-$serverDir = Resolve-Path 'package/BOBY-windows-x64/server'
+$serverDir = Resolve-Path "package/BOBY-windows-x64/$ServerDir"
 $log = "server-$Port.log"
-$srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -ArgumentList "$Port" -WorkingDirectory $serverDir -PassThru `
+$srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -ArgumentList "$Port $ServerArgs" -WorkingDirectory $serverDir -PassThru `
        -RedirectStandardOutput $log -RedirectStandardError "server-$Port-err.log"
 Start-Sleep -Seconds 3
 
 $exe = Get-ChildItem build-testclient -Recurse -Filter $Test | Select-Object -First 1
-& $exe.FullName --map Common/Map/boby_map.json --port $Port 2>&1 | Tee-Object "$Test.log"
+$extra = if ($TestArgs) { $TestArgs -split ' ' } else { @() }
+& $exe.FullName --map Common/Map/boby_map.json --port $Port @extra 2>&1 | Tee-Object "$Test.log"
 $code = $LASTEXITCODE
 $alive = -not $srv.HasExited
 if ($alive) { Stop-Process -Id $srv.Id -Force }

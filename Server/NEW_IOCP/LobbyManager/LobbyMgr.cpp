@@ -66,11 +66,13 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 
             auto &ring = pl.m_recv_ring;
             ring.CommitWrite(num_bytes); // WSARecv 가 링 버퍼에 직접 쓴 만큼 write 위치 이동
+            g_stats.bytesIn += num_bytes;
 
             // 완전한 패킷만 꺼내 처리한다. 불완전한 패킷은 링 버퍼에 그대로 남는다(복사 없음).
             // size 가 [size+type, MAX_BUFFER] 를 벗어나면 비정상 패킷이다.
             bool valid = ring.DispatchPackets(MIN_PACKET_SIZE, MAX_BUFFER,
                                               [&](unsigned char *packet) {
+                                                  ++g_stats.packetsIn;
                                                   if (pl.m_state != PLST_CLOSING && pl.m_state != PLST_FREE)
                                                       process_packet(key, packet);
                                               });
@@ -90,6 +92,9 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
         {
             // 송신 실패 통지는 그 송신의 소켓이 지금 이 슬롯의 소켓일 때만 처리한다.
             // (이미 끊겨서 새 접속자가 받은 슬롯이면 무시)
+            --g_stats.sendsPending;
+            if (FALSE == ret)
+                ++g_stats.sendFailures;
             if (FALSE == ret && arr_player[key].m_socket == ex_over->m_csocket)
                 disconnect(key);
             delete ex_over;
@@ -104,6 +109,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             }
             else
             {
+                ++g_stats.accepts;
                 int c_id = get_new_player_id(ex_over->m_csocket);
                 if (-1 != c_id)
                 {
@@ -113,6 +119,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                 else
                 {
                     // 빈 슬롯이 없으면 accept 된 소켓을 바로 닫는다.
+                    ++g_stats.rejectedFull;
                     closesocket(ex_over->m_csocket);
                 }
             }
@@ -158,7 +165,9 @@ void LobbyMgr::disconnect(int p_id)
     }
     if (previous != PLST_CLOSING)
     {
-        cout << "player " << p_id << " disconnected" << endl;
+        ++g_stats.disconnects;
+        if (!quietDisconnects)
+            cout << "player " << p_id << " disconnected" << endl;
         // 처음 끊길 때 한 번만: 로비 / 게임에서 뺀다
         if (previous == PLST_INLOBBY || previous == PLST_INGAME)
             leave_room(p_id, previous);
@@ -231,13 +240,21 @@ void LobbyMgr::do_send(int p_id, void *p)
     memcpy(s_over->m_packetbuf, p, p_size);
     s_over->m_wsabuf[0].buf = reinterpret_cast<CHAR *>(s_over->m_packetbuf);
     s_over->m_wsabuf[0].len = p_size;
+    ++g_stats.sendsPending; // 완료 통지(OP_SEND)에서 줄인다. 통지가 먼저 와도 음수가 되지 않게 보내기 전에 올린다
     int ret = WSASend(arr_player[p_id].m_socket, s_over->m_wsabuf, 1,
                       nullptr, 0, &s_over->m_over, nullptr);
+    if (0 == ret || WSA_IO_PENDING == WSAGetLastError())
+    {
+        ++g_stats.packetsOut;
+        g_stats.bytesOut += p_size;
+    }
     if (0 != ret)
     {
         int err_no = WSAGetLastError();
         if (WSA_IO_PENDING != err_no)
         {
+            --g_stats.sendsPending;
+            ++g_stats.sendFailures;
             // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다.
             // 정리(disconnect)는 워커 스레드에서만 한다: 소켓을 shutdown 하면 걸려 있는 수신이 실패로 끝나고,
             // 워커가 그 통지를 받아 disconnect 한다. (AI 스레드에서 방 목록을 고치지 않게)
@@ -509,13 +526,28 @@ void LobbyMgr::Update()
     auto next = chrono::steady_clock::now();
     while (true)
     {
+        const auto tick_start = chrono::steady_clock::now();
+        int running = 0;
         for (auto &game : arr_game)
         {
             if (!game.isRunning)
                 continue;
+            ++running;
             for (auto &packet : game.Tick())
                 do_send(packet.playerId, packet.bytes.data());
         }
+        // 계측: 방 전체를 한 번 도는 데 걸린 시간 (게임 로직 + 패킷 생성 + WSASend). 16.7ms 를 넘으면 틱이 밀린다.
+        g_stats.RecordTick(chrono::duration<double, std::milli>(chrono::steady_clock::now() - tick_start).count(),
+                           running);
+        g_stats.MaybeReport([this] {
+            int users = 0;
+            for (auto &pl : arr_player)
+            {
+                lock_guard<mutex> gl{pl.m_slock};
+                users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
+            }
+            return users;
+        });
 
         next += kTick;
         const auto now = chrono::steady_clock::now();

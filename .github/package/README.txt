@@ -1,7 +1,8 @@
 ﻿BOBY Windows x64 빌드 결과물 (GitHub Actions, Visual Studio 2022)
 =================================================================
 
-server\TCPServer.exe        게임 서버 (포트 9000). 정적 CRT 라 VS 없이 실행됨
+server\TCPServer.exe        게임 서버 (포트 9000, Release 빌드). 정적 CRT 라 VS 없이 실행됨
+server-debug\TCPServer.exe  같은 서버의 Debug 빌드 (CI 기능 테스트용, 느림)
 Map\boby_map.json, map1.raw  서버와 2D 클라이언트가 같이 읽는 맵 (exe 기준 ..\Map\). 폴더 구조를 유지할 것
 testclient\TestClient2D.exe 2D 테스트 클라이언트. 정적 CRT 라 VS 없이 실행됨
 veles\Veles.exe             3D 클라이언트 (Debug)
@@ -9,7 +10,10 @@ veles\Veles.exe             3D 클라이언트 (Debug)
 빠른 실행 (서버 + 2D 클라이언트)
 --------------------------------
 1. server\TCPServer.exe 실행
-   - 옵션: TCPServer.exe [포트] [--cheats]  (기본 포트 9000, --cheats 는 디버그 치트 키 B/N/M 을 켬)
+   - 옵션: TCPServer.exe [포트] [--cheats] [--stats 파일.csv] [--stats-interval 초] [--quiet]
+     기본 포트 9000. --cheats 는 디버그 치트 키 B/N/M 을 켬.
+     5초마다 "[stats]" 줄로 접속자, 방, 틱 시간(평균 / p99 / 최대), 송수신량을 출력합니다.
+     --stats 를 주면 1초마다 CSV 로 기록합니다. --quiet 는 접속 종료 로그를 끕니다 (부하 테스트용).
    - "ODBC connect failed" 가 나와도 정상입니다 (DB 없이도 게임은 진행됨)
    - Windows 방화벽 허용 창이 뜨면 허용
 2. testclient\TestClient2D.exe 실행
