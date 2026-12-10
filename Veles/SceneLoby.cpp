@@ -241,17 +241,11 @@ void SceneLoby::Update(float fTimeElapsed, ServerMgr* servermgr)
 		}
 	}
 
-	if (servermgr->SCpacket_lobby.type == SC_LOBBY_TO_GAME_PACKET) {
+	// 모두 Ready: 게임 화면으로. 내 번호는 곧이어 오는 SC_GAME_START 로 ServerMgr 가 채운다.
+	if (servermgr->SCpacket_lobby.type == SC_LOBBY_TO_GAME_PACKET || servermgr->game.Started()) {
 		servermgr->state = 1;
 		sceneChangeFlag = true;
 		cout << "sceneChangeFlag: " << sceneChangeFlag << endl;
-
-		servermgr->RecvPacket();
-		cout << "ingame packet type: " << servermgr->SCpacket_ingame.type << endl;
-		if (servermgr->SCpacket_ingame.type == SC_SET_ID_PACKET) {
-			cout << "SET_ID_PACKET RECV: " <<  servermgr->SCpacket_ingame.playerId << endl;
-			servermgr->myID = servermgr->SCpacket_ingame.playerId;
-		}
 	}
 }
 

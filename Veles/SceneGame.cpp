@@ -1250,7 +1250,8 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 	gsItemPacket.doSend = false;
 	packet_type = CS_INGAME_PACKET;
 	//서버 패킷기반 업데이트
-	if (servermgr->id_init == false) {
+	// 내 번호는 SC_GAME_START 로 온다 (LOBBY_TO_GAME 직후). 받기 전에는 다른 플레이어 번호를 정하지 않는다.
+	if (servermgr->id_init == false && servermgr->game.Started()) {
 		playerID = servermgr->myID;
 		servermgr->CSpacket_ingame.playerId = servermgr->myID;
 
@@ -1265,32 +1266,27 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 		servermgr->id_init = true;
 	}
 
-	//서버 패킷기반 업데이트
-	switch (servermgr->SCpacket_ingame.type)
+	//서버 패킷기반 업데이트: 서버가 보낸 시작 상태 + 스냅샷 + 이벤트를 합친 전체 상태(gameState)를 읽는다
+	if (servermgr->game.Ended())
 	{
-	case SC_SET_ID_PACKET:
-	{
-		break;
-	}
-	case SC_GAME_TO_ENDING_PACKET:
 		sceneChangeFlag = true;
-		break;
-	default:
+	}
+	else if (servermgr->game.HasSnapshot())
 	{
-		gsPlayer->SetPosition(servermgr->SCpacket_ingame.players[servermgr->myID].position);
-		gsPlayer->SetHp(servermgr->SCpacket_ingame.players[servermgr->myID].status.healthPoints, servermgr->SCpacket_ingame.players[servermgr->myID].status.maxHealthPoints);
-		gsPlayer->SetBullet(servermgr->SCpacket_ingame.players[servermgr->myID].ammoCount);
-		gsPlayer->SetAttackSpeed(servermgr->SCpacket_ingame.players[servermgr->myID].status.attackSpeed);
-		gsZoneNum = servermgr->SCpacket_ingame.players[servermgr->myID].zoneNumber;
+		gsPlayer->SetPosition(servermgr->gameState.players[servermgr->myID].position);
+		gsPlayer->SetHp(servermgr->gameState.players[servermgr->myID].status.healthPoints, servermgr->gameState.players[servermgr->myID].status.maxHealthPoints);
+		gsPlayer->SetBullet(servermgr->gameState.players[servermgr->myID].ammoCount);
+		gsPlayer->SetAttackSpeed(servermgr->gameState.players[servermgr->myID].status.attackSpeed);
+		gsZoneNum = servermgr->gameState.players[servermgr->myID].zoneNumber;
 
 		gsPlayer->Update(timer);
 
-		if (servermgr->SCpacket_ingame.players[servermgr->myID].currentItem != ItemEmpty)
+		if (servermgr->gameState.players[servermgr->myID].currentItem != ItemEmpty)
 		{
-			gsPlayer->SetItem(servermgr->SCpacket_ingame.players[servermgr->myID].currentItem);
+			gsPlayer->SetItem(servermgr->gameState.players[servermgr->myID].currentItem);
 		}
 
-		if (servermgr->SCpacket_ingame.players[servermgr->myID].isReloading)
+		if (servermgr->gameState.players[servermgr->myID].isReloading)
 		{
 			ReloadAmmo();
 			
@@ -1313,12 +1309,12 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 
 		for (auto& i : gsOtherPlayer)
 		{
-			Vector3 pos = servermgr->SCpacket_ingame.players[i->Player_ID].position;
-			Vector3 look = servermgr->SCpacket_ingame.players[i->Player_ID].lookDirection;
-			Vector3 cameraLook = servermgr->SCpacket_ingame.players[i->Player_ID].cameraLook;
+			Vector3 pos = servermgr->gameState.players[i->Player_ID].position;
+			Vector3 look = servermgr->gameState.players[i->Player_ID].lookDirection;
+			Vector3 cameraLook = servermgr->gameState.players[i->Player_ID].cameraLook;
 
 			i->SetServerData(pos, look, cameraLook);
-			i->GetFbxObject()->AnimationChange(servermgr->SCpacket_ingame.players[i->Player_ID].state);
+			i->GetFbxObject()->AnimationChange(servermgr->gameState.players[i->Player_ID].state);
 			i->Update(timeElapsed, gsCamera);
 		}
 
@@ -1326,56 +1322,56 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 		{
 			auto it = find(gsZone.at(gsZoneNum).monsterID.begin(), gsZone.at(gsZoneNum).monsterID.end(), i);
 			if (it == gsZone.at(gsZoneNum).monsterID.end()) continue;
-			Vector3 pos = servermgr->SCpacket_ingame.npcs[i].position;
-			Vector3 look = servermgr->SCpacket_ingame.npcs[i].lookDirection;
-			UINT hp = servermgr->SCpacket_ingame.npcs[i].healthPoints;
+			Vector3 pos = servermgr->gameState.npcs[i].position;
+			Vector3 look = servermgr->gameState.npcs[i].lookDirection;
+			UINT hp = servermgr->gameState.npcs[i].healthPoints;
 		
 
 			gsMonster[i]->SetServerData(pos, look, look);
-			gsMonster[i]->GetFbxObject()->AnimationChange(servermgr->SCpacket_ingame.npcs[i].state);
+			gsMonster[i]->GetFbxObject()->AnimationChange(servermgr->gameState.npcs[i].state);
 			gsMonster[i]->SetHp(hp);
-			if(servermgr->SCpacket_ingame.npcs[i].isAttack)
+			if(servermgr->gameState.npcs[i].isAttack)
 				gsMonster[i]->Attack();
 			gsMonster[i]->Update(timeElapsed, gsCamera);
 		}
 
 		for (UINT i = 0; i < gsInteractObjects.size(); ++i)
 		{
-			Vector3 pos = servermgr->SCpacket_ingame.interactions[i].position;
-			Vector3 look = servermgr->SCpacket_ingame.interactions[i].lookDirection;
+			Vector3 pos = servermgr->gameState.interactions[i].position;
+			Vector3 look = servermgr->gameState.interactions[i].lookDirection;
 		
 			gsInteractObjects[i]->SetServerData(pos, look, look);
 			for (int j = 0; j < 4; ++j)
 			{
-				gsInteractObjects[i]->SetItem(j, servermgr->SCpacket_ingame.interactions[i].items[j].itemType);
-				gsInteractObjects[i]->SetItemAlive(j, servermgr->SCpacket_ingame.interactions[i].items[j].isAlive);
+				gsInteractObjects[i]->SetItem(j, servermgr->gameState.interactions[i].items[j].itemType);
+				gsInteractObjects[i]->SetItemAlive(j, servermgr->gameState.interactions[i].items[j].isAlive);
 			}
-			if (servermgr->SCpacket_ingame.interactions[i].isInteracting)
+			if (servermgr->gameState.interactions[i].isInteracting)
 				gsInteractObjects[i]->Interact();
 			gsInteractObjects[i]->Update(timeElapsed, gsCamera);
 		}
 
 		for (int i = 0; i < gsStones.size(); ++i)
 		{
-			gsStones.at(i)->SetIsAlive(servermgr->SCpacket_ingame.stones[i].isActive);
-			gsStones.at(i)->Move(servermgr->SCpacket_ingame.stones[i].position);
+			gsStones.at(i)->SetIsAlive(servermgr->gameState.stones[i].isActive);
+			gsStones.at(i)->Move(servermgr->gameState.stones[i].position);
 		}
 
 		for (int i = 0; i < gsEffectRangeAttack.size(); ++i)
 		{
-			gsEffectRangeAttack.at(i)->SetIsAlive(servermgr->SCpacket_ingame.attacks[i].isActive);
-			gsEffectRangeAttack.at(i)->SetPosition(servermgr->SCpacket_ingame.attacks[i].position);
+			gsEffectRangeAttack.at(i)->SetIsAlive(servermgr->gameState.attacks[i].isActive);
+			gsEffectRangeAttack.at(i)->SetPosition(servermgr->gameState.attacks[i].position);
 		}
 		for (int j = 0; j < 5; ++j)
 		{
-			if (servermgr->SCpacket_ingame.players[servermgr->myID].bullet[j].isInUse)
+			if (servermgr->gameState.players[servermgr->myID].bullet[j].isInUse)
 			{
-				Vector3 colPos = servermgr->SCpacket_ingame.players[servermgr->myID].bullet[j].position;
+				Vector3 colPos = servermgr->gameState.players[servermgr->myID].bullet[j].position;
 				Matrix4x4 colWorld = Matrix4x4::identity;
 				colWorld._41 = colPos.x;
 				colWorld._42 = colPos.y;
 				colWorld._43 = colPos.z;
-				ObjectType colType = servermgr->SCpacket_ingame.players[servermgr->myID].bullet[j].type;
+				ObjectType colType = servermgr->gameState.players[servermgr->myID].bullet[j].type;
 				if (colType == StaticType)
 				{
 					for (int i = 1; i < 6; ++i)
@@ -1414,8 +1410,8 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 		servermgr->CSpacket_ingame.type = packet_type;
 		servermgr->CSpacket_ingame.playerId = servermgr->myID;
 
-		break;
-	}
+		// 맞은 곳(bullet[])과 얻은 아이템(currentItem)은 한 번만 오는 이벤트: 처리했으니 지운다
+		servermgr->game.ClearOneShotEvents();
 	}
 	
 	for (auto a : gsEffects) a->Update(timeElapsed, gsCamera);

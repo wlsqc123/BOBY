@@ -190,7 +190,7 @@ bool SceneEnding::CheckMousePos(Vector2 min, Vector2 max)
 
 void SceneEnding::Update(float fTimeElapsed, ServerMgr* servermgr)
 {
-	int time = servermgr->SCpacket_ingame.playTime;
+	int time = servermgr->gameState.playTime;
 	string timeToWord;
 	timeToWord += to_string((time / 60));
 	timeToWord += ":";
