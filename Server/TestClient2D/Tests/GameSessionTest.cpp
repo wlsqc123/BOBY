@@ -193,11 +193,13 @@ private:
                     for (Client *t : targets)
                     {
                         Send(*t, &lobby, sizeof(lobby));
-                        sc_ingame_packet set_id{};
-                        set_id.size = sizeof(set_id);
-                        set_id.type = SC_SET_ID_PACKET;
-                        set_id.playerId = t->lobby_index;
-                        Send(*t, &set_id, sizeof(set_id));
+                        sc_game_start_packet start = gamestate::Zeroed<sc_game_start_packet>();
+                        start.size = sizeof(start);
+                        start.type = SC_GAME_START_PACKET;
+                        start.playerIndex = t->lobby_index;
+                        start.npcs[3].healthPoints = 200;
+                        start.interactions[6].isInteracting = false;
+                        Send(*t, &start, sizeof(start));
                     }
                 }
                 else
@@ -208,7 +210,7 @@ private:
             }
             else
             {
-                // PLST_INGAME: 입력 1번 -> 스냅샷 1번 (GameMgr::ProcessPacket 의 이동식과 동일)
+                // PLST_INGAME: 입력을 반영하고 방 전체에 스냅샷 (실제 서버는 30Hz 틱마다, 여기서는 입력마다)
                 assert(size == static_cast<int>(sizeof(cs_ingame_packet)));
                 auto *p = reinterpret_cast<cs_ingame_packet *>(buf.data());
                 assert(p->playerId == c.lobby_index);
@@ -223,19 +225,65 @@ private:
                 if (p->input.Key_M)
                     ended_ = true;
 
-                sc_ingame_packet snap{};
-                snap.size = sizeof(snap);
-                snap.type = ended_ ? SC_GAME_TO_ENDING_PACKET : SC_INGAME_PACKET;
-                snap.playTime = ended_ ? 42 : 0;
-                for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+                std::vector<std::vector<unsigned char>> out;
+                auto add = [&out](const void *p, size_t n) {
+                    const unsigned char *b = static_cast<const unsigned char *>(p);
+                    out.emplace_back(b, b + n);
+                };
+                if (p->type == CS_SHOOT_PACKET)
                 {
-                    snap.players[i].id = static_cast<unsigned short>(i);
-                    snap.players[i].position = pos_[i];
-                    snap.players[i].ammoCount = static_cast<short>(ammo_[i]);
-                    snap.players[i].status.healthPoints = 100;
+                    sc_shot_packet shot = gamestate::Zeroed<sc_shot_packet>();
+                    shot.size = sizeof(shot);
+                    shot.type = SC_SHOT_PACKET;
+                    shot.playerIndex = c.lobby_index;
+                    shot.bullet[0].isInUse = true;
+                    shot.bullet[0].type = NPCType;
+                    add(&shot, sizeof(shot));
+                    // 쏘면 3번 몬스터가 맞고 6번 문이 열리는 것으로 친다 (바뀐 것만 보내는지 확인용)
+                    npc_hp_ -= 10;
+                    sc_object_packet door = gamestate::Zeroed<sc_object_packet>();
+                    door.size = sizeof(door);
+                    door.type = SC_OBJECT_PACKET;
+                    door.id = 6;
+                    door.object.isInteracting = true;
+                    add(&door, sizeof(door));
                 }
+                if (ended_)
+                {
+                    sc_game_end_packet end{sizeof(sc_game_end_packet), SC_GAME_END_PACKET, 42};
+                    add(&end, sizeof(end));
+                }
+                else
+                {
+                    sc_snapshot_header h = gamestate::Zeroed<sc_snapshot_header>();
+                    h.tick = ++tick_;
+                    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+                    {
+                        h.players[i].position = pos_[i];
+                        h.players[i].ammoCount = static_cast<short>(ammo_[i]);
+                        h.players[i].healthPoints = 100;
+                    }
+                    std::vector<net_npc> npcs;
+                    if (p->type == CS_SHOOT_PACKET)
+                    {
+                        net_npc n = gamestate::Zeroed<net_npc>();
+                        n.id = 3;
+                        n.healthPoints = npc_hp_;
+                        npcs.push_back(n);
+                    }
+                    net_projectile fly = gamestate::Zeroed<net_projectile>();
+                    fly.index = static_cast<unsigned char>(tick_ % NUM_RANGE_ATTACKS);
+                    fly.position = Vector3{1, 2, 3};
+                    out.push_back(gamestate::EncodeSnapshot(h, npcs, {fly}, {}));
+                }
+                std::vector<Client *> targets;
+                for (auto &o : clients_)
+                    if (o->in_game)
+                        targets.push_back(o.get());
                 lk.unlock();
-                Send(c, &snap, sizeof(snap));
+                for (Client *t : targets)
+                    for (const auto &bytes : out)
+                        Send(*t, bytes.data(), static_cast<int>(bytes.size()));
             }
         }
     }
@@ -249,6 +297,8 @@ private:
     Vector3 pos_[MAX_NUM_PLAYER] = {};
     int ammo_[MAX_NUM_PLAYER] = {30, 30, 30, 30};
     bool ended_ = false;
+    unsigned int tick_ = 0;
+    int npc_hp_ = 200;
     std::thread accept_thread_;
     std::vector<std::thread> threads_; // accept_thread_ 가 mu_ 를 잡고 추가
 };
@@ -328,12 +378,34 @@ void TestFullFlow()
         b1.SendInput(KeyInput{}, look, cam, false);
     }
     me.SendInput(KeyInput{}, look, cam, true); // 사격 1번
-    assert(PollUntil(all, [&] { return me.SnapshotsIn() >= 21 && b1.SnapshotsIn() >= 20; }));
+    // 서버는 입력마다 방 전체에 스냅샷을 보낸다 (내 입력 21번 + b1 입력 20번 = 41번)
+    assert(PollUntil(all, [&] {
+        for (auto *s : all)
+            if (s->SnapshotsIn() < 41)
+                return false;
+        return true;
+    }));
     const auto &snap = me.Snapshot();
     assert(snap.players[0].position.z == 100.f);
     assert(snap.players[0].position.x == 0.f);
     assert(snap.players[0].ammoCount == 29);
     assert(snap.players[1].position.z == 0.f);
+    // 다른 플레이어(b1)도 같은 상태를 받는다
+    assert(b1.Snapshot().players[0].position.z == 100.f && b1.Snapshot().players[0].ammoCount == 29);
+    // 이벤트: 맞은 곳, 바뀐 몬스터 하나, 열린 문. 바뀌지 않은 몬스터는 처음 상태 그대로
+    assert(snap.players[0].bullet[0].isInUse && b2.Snapshot().players[0].bullet[0].isInUse);
+    assert(snap.npcs[3].healthPoints == 190);
+    assert(snap.interactions[6].isInteracting);
+    me.Game().ClearOneShotEvents();
+    assert(!me.Snapshot().players[0].bullet[0].isInUse);
+    // 투사체: 마지막 스냅샷에 있는 것 하나만 활성
+    int active = 0;
+    for (const auto &a : snap.attacks)
+        active += a.isActive ? 1 : 0;
+    assert(active == 1);
+    // 마지막 스냅샷: 투사체 1개 (+ 그것이 사격 직후 스냅샷이면 바뀐 몬스터 1마리). 입력이 다른 연결에서 오므로 순서는 정해지지 않음
+    const int plain = static_cast<int>(sizeof(sc_snapshot_header) + sizeof(net_projectile));
+    assert(me.LastSnapshotBytes() == plain || me.LastSnapshotBytes() == plain + static_cast<int>(sizeof(net_npc)));
 
     // 게임 종료
     KeyInput end;
@@ -412,12 +484,79 @@ void TestUnknownTypeAndServerClose()
     close(lfd);
     std::printf("TestUnknownTypeAndServerClose: OK\n");
 }
+
+// 스냅샷 인코딩 / 디코딩, 잘못된 패킷 거부
+void TestSnapshotCodec()
+{
+    gamestate::GameStateBuilder b;
+    sc_game_start_packet start = gamestate::Zeroed<sc_game_start_packet>();
+    start.size = sizeof(start);
+    start.type = SC_GAME_START_PACKET;
+    start.playerIndex = 2;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+        start.npcs[i].healthPoints = 100 + i;
+    assert(b.Apply(reinterpret_cast<unsigned char *>(&start), sizeof(start)));
+    assert(b.Started() && b.MyIndex() == 2 && !b.HasSnapshot());
+
+    sc_snapshot_header h = gamestate::Zeroed<sc_snapshot_header>();
+    h.tick = 7;
+    h.zoneNumber = 1;
+    h.players[2].position = Vector3{5, 6, 7};
+    h.players[2].isReloading = 1;
+    net_npc n = gamestate::Zeroed<net_npc>();
+    n.id = 9;
+    n.healthPoints = 1;
+    n.state = Dead;
+    net_projectile a = gamestate::Zeroed<net_projectile>(), st = gamestate::Zeroed<net_projectile>();
+    a.index = 4;
+    st.index = 9;
+    st.position = Vector3{0, 50, 0};
+    std::vector<unsigned char> bytes = gamestate::EncodeSnapshot(h, {n}, {a}, {st});
+    assert(bytes.size() == sizeof(sc_snapshot_header) + sizeof(net_npc) + 2 * sizeof(net_projectile));
+    assert(b.Apply(bytes.data(), static_cast<int>(bytes.size())));
+    const GameState &s = b.State();
+    assert(s.tick == 7 && s.zoneNumber == 1 && s.players[2].zoneNumber == 1);
+    assert(s.players[2].position.z == 7.f && s.players[2].isReloading);
+    assert(s.npcs[9].healthPoints == 1 && s.npcs[9].state == Dead);
+    assert(s.npcs[8].healthPoints == 108); // 목록에 없는 몬스터는 그대로
+    assert(s.attacks[4].isActive && !s.attacks[3].isActive && s.stones[9].isActive && s.stones[9].position.y == 50.f);
+
+    // 다음 스냅샷에 투사체가 없으면 비활성
+    std::vector<unsigned char> empty = gamestate::EncodeSnapshot(h, {}, {}, {});
+    assert(empty.size() == sizeof(sc_snapshot_header));
+    assert(b.Apply(empty.data(), static_cast<int>(empty.size())));
+    assert(!b.State().attacks[4].isActive && !b.State().stones[9].isActive);
+
+    // 잘못된 패킷: 개수와 길이가 다름, 범위 밖 번호, 크기가 다른 고정 패킷
+    std::vector<unsigned char> cut(bytes.begin(), bytes.end() - 1);
+    assert(!b.Apply(cut.data(), static_cast<int>(cut.size())));
+    net_npc bad = n;
+    bad.id = MAX_NUM_OBJECT;
+    std::vector<unsigned char> bad_id = gamestate::EncodeSnapshot(h, {bad}, {}, {});
+    assert(!b.Apply(bad_id.data(), static_cast<int>(bad_id.size())));
+    sc_game_end_packet end{sizeof(sc_game_end_packet), SC_GAME_END_PACKET, 99};
+    assert(!b.Apply(reinterpret_cast<unsigned char *>(&end), sizeof(end) - 4));
+    assert(b.Apply(reinterpret_cast<unsigned char *>(&end), sizeof(end)) && b.Ended() && b.State().playTime == 99);
+    sc_item_packet item{sizeof(sc_item_packet), SC_ITEM_PACKET, 1, ItemMaxHpUp};
+    assert(b.Apply(reinterpret_cast<unsigned char *>(&item), sizeof(item)));
+    assert(b.State().players[1].currentItem == ItemMaxHpUp);
+    b.ClearOneShotEvents();
+    assert(b.State().players[1].currentItem == ItemEmpty);
+    item.item = 999;
+    assert(!b.Apply(reinterpret_cast<unsigned char *>(&item), sizeof(item)));
+
+    std::printf("TestSnapshotCodec: OK (old full snapshot %d bytes; now header %zu + 32 per changed monster + 16 "
+                "per projectile; start %zu bytes once)\n",
+                2840, sizeof(sc_snapshot_header), sizeof(sc_game_start_packet));
+}
 } // namespace
 
 int main()
 {
-    std::printf("sizeof cs_lobby=%zu sc_lobby=%zu cs_ingame=%zu sc_ingame=%zu\n", sizeof(cs_lobby_packet),
-                sizeof(sc_lobby_packet), sizeof(cs_ingame_packet), sizeof(sc_ingame_packet));
+    std::printf("sizeof cs_lobby=%zu sc_lobby=%zu cs_ingame=%zu snapshot header=%zu game start=%zu\n",
+                sizeof(cs_lobby_packet), sizeof(sc_lobby_packet), sizeof(cs_ingame_packet), sizeof(sc_snapshot_header),
+                sizeof(sc_game_start_packet));
+    TestSnapshotCodec();
     TestFullFlow();
     TestInvalidSizeDisconnects();
     TestUnknownTypeAndServerClose();

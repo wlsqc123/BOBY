@@ -77,11 +77,22 @@ std::vector<std::unique_ptr<GameSession>> g_bots;
 int g_mouseX = 0, g_mouseY = 0;
 bool g_lmb = false;
 bool g_showSight = true; // V: 몬스터 감지 범위 표시
+
+// 서버가 판정한 명중 지점 (SC_SHOT 은 쏠 때 한 번만 오므로 잠깐 남겨 그린다)
+struct HitMarker
+{
+    float x, z;
+    int player;
+    ULONGLONG until;
+};
+std::vector<HitMarker> g_hits;
 float g_zoom = kDefaultZoom;
 
 ULONGLONG g_lastInputMs = 0, g_lastBotMs = 0, g_lastShotMs = 0, g_flashUntilMs = 0;
 ULONGLONG g_statSecMs = 0;
 long long g_statSnapBase = 0;
+long long g_statBytesBase = 0;
+int g_bytesPerSec = 0;
 int g_snapshotsPerSec = 0;
 
 Vector3 g_aimTarget{};
@@ -432,6 +443,19 @@ void Tick()
     for (auto &b : g_bots)
         b->Poll();
 
+    // 이번에 받은 명중 지점을 0.4초 동안 그리도록 옮기고, 받은 상태에서는 지운다 (한 번만 처리)
+    if (g_me)
+    {
+        GameState &state = g_me->Game().MutableState();
+        for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+            for (const auto &bl : state.players[i].bullet)
+                if (bl.isInUse)
+                    g_hits.push_back(HitMarker{bl.position.x, bl.position.z, i, now + 400});
+        g_me->Game().ClearOneShotEvents();
+    }
+    g_hits.erase(std::remove_if(g_hits.begin(), g_hits.end(), [now](const HitMarker &h) { return h.until < now; }),
+                 g_hits.end());
+
     if (g_me && g_me->State() == SessionState::InGame && g_me->MyIndex() >= 0 && now - g_lastInputMs >= kInputIntervalMs)
     {
         g_lastInputMs = now;
@@ -449,6 +473,8 @@ void Tick()
     if (now - g_statSecMs >= 1000)
     {
         long long total = g_me ? g_me->SnapshotsIn() : 0;
+        g_bytesPerSec = g_me ? static_cast<int>(g_me->BytesIn() - g_statBytesBase) : 0;
+        g_statBytesBase = g_me ? g_me->BytesIn() : 0;
         g_snapshotsPerSec = static_cast<int>(total - g_statSnapBase);
         g_statSnapBase = total;
         g_statSecMs = now;
@@ -598,14 +624,15 @@ void DrawWorld(HDC dc, const View &v)
         Text(dc, p.x + r + 4, p.y - 8, c, L"P%d%ls %d/%dhp", i, i == my ? L"(me)" : L"", pl.status.healthPoints,
              pl.status.maxHealthPoints);
 
-        // 서버가 판정한 명중 지점
-        for (const auto &bl : pl.bullet)
-            if (bl.isInUse)
-            {
-                POINT h = v.ToScreen(bl.position.x, bl.position.z);
-                Line(dc, POINT{h.x - 5, h.y - 5}, POINT{h.x + 6, h.y + 6}, c);
-                Line(dc, POINT{h.x - 5, h.y + 5}, POINT{h.x + 6, h.y - 6}, c);
-            }
+    }
+
+    // 서버가 판정한 명중 지점
+    for (const auto &hit : g_hits)
+    {
+        const COLORREF c = kPlayerColors[hit.player];
+        POINT h = v.ToScreen(hit.x, hit.z);
+        Line(dc, POINT{h.x - 5, h.y - 5}, POINT{h.x + 6, h.y + 6}, c);
+        Line(dc, POINT{h.x - 5, h.y + 5}, POINT{h.x + 6, h.y - 6}, c);
     }
 
     // 내 조준선 (발사 순간에는 굵게)
@@ -642,8 +669,9 @@ void DrawHud(HDC dc, const View &v)
         y += 18;
     }
 
-    Text(dc, 10, y, dim, L"Snapshots/s %d   In %.1f KB   Out %.1f KB   Inputs %lld   Zoom %.2f", g_snapshotsPerSec,
-         g_me->BytesIn() / 1024.0, g_me->BytesOut() / 1024.0, g_me->InputsSent(), v.zoom);
+    Text(dc, 10, y, dim, L"Snapshots/s %d (%d B each)   In %.1f KB/s, %.1f KB total   Out %.1f KB   Inputs %lld   Zoom %.2f",
+         g_snapshotsPerSec, g_me->LastSnapshotBytes(), g_bytesPerSec / 1024.0, g_me->BytesIn() / 1024.0,
+         g_me->BytesOut() / 1024.0, g_me->InputsSent(), v.zoom);
     y += 18;
 
     // 커서 위치의 월드 좌표와 지형 높이 (서버는 플레이어 y = 지형 높이 + 100 으로 붙임)

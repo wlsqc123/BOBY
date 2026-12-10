@@ -28,7 +28,4 @@ struct Vector3
 };
 
 #include "../../Common/Protocol.h"
-
-// 서버가 보내는 패킷 중 가장 큰 것 (수신 버퍼 크기와 패킷 검증에 사용)
-constexpr int MAX_SC_PACKET_SIZE = static_cast<int>(
-    sizeof(sc_ingame_packet) > sizeof(sc_lobby_packet) ? sizeof(sc_ingame_packet) : sizeof(sc_lobby_packet));
+#include "../../Common/GameState.h" // 게임 패킷 -> 전체 상태 (서버, Veles 와 같은 코드)

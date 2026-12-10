@@ -70,14 +70,15 @@ Vector3 Normalize(float x, float z)
     return Vector3{x / len, 0.f, z / len};
 }
 
-// 입력 n 번을 보내고 그만큼 스냅샷을 받을 때까지 기다린다 (서버는 입력 1번에 스냅샷 1번)
+// 입력 n 번을 보내고, 입력마다 서버가 그것을 반영한 뒤의 스냅샷을 받을 때까지 기다린다.
+// 서버는 입력에 응답하지 않고 30Hz 로 스냅샷을 보내므로, 보낸 뒤 스냅샷 2개가 오면 반영된 상태다.
 bool Send(GameSession &me, const KeyInput &in, const Vector3 &look, int n, std::chrono::milliseconds gap = 0ms)
 {
     for (int i = 0; i < n; ++i)
     {
         const long long before = me.SnapshotsIn();
         me.SendInput(in, look, look, false);
-        if (!PollUntil([&] { return me.SnapshotsIn() > before; }, 5000ms))
+        if (!PollUntil([&] { return me.SnapshotsIn() >= before + 2; }, 5000ms))
             return false;
         if (gap.count() > 0)
             std::this_thread::sleep_for(gap);
@@ -96,10 +97,13 @@ void Walk(GameSession &me, const Vector3 &look, double seconds, std::chrono::mil
     auto next = start;
     while (std::chrono::steady_clock::now() < end)
     {
-        Send(me, forward, look, 1);
+        me.SendInput(forward, look, look, false);
         next += interval;
-        std::this_thread::sleep_until(next);
+        PollUntil([&] { return std::chrono::steady_clock::now() >= next; }, interval + 50ms);
     }
+    // 마지막 입력까지 반영된 스냅샷을 받는다
+    const long long before = me.SnapshotsIn();
+    PollUntil([&] { return me.SnapshotsIn() >= before + 2; }, 5000ms);
 }
 
 // 살아 있을 때까지 (죽었으면 서버가 2초 뒤 시작 위치에서 되살린다) 빈 입력을 보내며 기다린다
@@ -344,6 +348,7 @@ int main(int argc, char **argv)
         long long base[4];
         for (int i = 0; i < 4; ++i)
             base[i] = g_all[i]->SnapshotsIn();
+        const long long bytes_before = me.BytesIn();
         long long snapshots_checked = 0, zombies = 0;
         int tick = 0;
         auto next = start;
@@ -405,18 +410,23 @@ int main(int argc, char **argv)
                         ++zombies;
             }
         }
-        const bool answered = PollUntil([&] {
-            for (int i = 0; i < 4; ++i)
-                if (g_all[i]->SnapshotsIn() - base[i] < sent[i])
-                    return false;
-            return true;
-        }, 5000ms);
+        // 서버는 입력과 관계없이 30Hz 로 방 전체에 스냅샷을 보낸다: 8초면 봇마다 약 240개
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        long long fewest = 1LL << 40;
+        for (int i = 0; i < 4; ++i)
+            fewest = (std::min)(fewest, g_all[i]->SnapshotsIn() - base[i]);
+        const double per_second = fewest / seconds;
+        const double kb_per_second = (me.BytesIn() - bytes_before) / seconds / 1024.0;
         long long total_sent = sent[0] + sent[1] + sent[2] + sent[3];
         int killed = 0;
         for (const auto &npc : me.Snapshot().npcs)
             killed += npc.healthPoints <= 0 ? 1 : 0;
-        Report(answered, "concurrent load: " + std::to_string(total_sent) +
-                             " inputs from 4 bots in 8s, every input answered with a snapshot");
+        char load[220];
+        std::snprintf(load, sizeof(load),
+                      "concurrent load: %lld inputs from 4 bots in %.1fs; each bot got >= %.1f snapshots/s, "
+                      "last snapshot %d bytes, %.1f KB/s per client (old: 2840 bytes per input)",
+                      total_sent, seconds, per_second, me.LastSnapshotBytes(), kb_per_second);
+        Report(per_second > 24.0 && per_second < 36.0 && me.LastSnapshotBytes() < 1000, load);
         Report(zombies == 0, "no monster with hp 0 outside the Dead state (" + std::to_string(snapshots_checked) +
                                  " snapshots checked, " + std::to_string(killed) + " monsters dead at the end)");
     }
@@ -446,14 +456,26 @@ int main(int argc, char **argv)
                    Send(me, KeyInput{}, Vector3{1, 0, 0}, 1),
                "bad item requests (door slot, out of range, negative, closed chest) are ignored, server keeps running");
 
-        // 크기가 틀린 패킷(8바이트)은 응답 없이 버려지고, 다음 정상 입력은 처리된다
+        // 크기가 틀린 패킷(8바이트)은 버려지고, 연결은 유지되며 다음 정상 입력은 처리된다
         const int short_packet[2] = {8, CS_INGAME_PACKET};
-        const long long before_short = me.SnapshotsIn();
         me.SendRaw(short_packet, sizeof(short_packet));
-        const bool answered_normal = Send(me, KeyInput{}, Vector3{1, 0, 0}, 1);
-        PollUntil([] { return false; }, 300ms); // 혹시 오는 응답까지 받아 본다
-        Report(answered_normal && me.SnapshotsIn() == before_short + 1,
+        const auto before_short = Me(me).position;
+        KeyInput step;
+        step.Key_W = true;
+        const bool answered_normal = Send(me, step, Vector3{1, 0, 0}, 3, 20ms);
+        const auto after_short = Me(me).position;
+        Report(answered_normal && me.Connected() &&
+                   (after_short.x != before_short.x || after_short.z != before_short.z || Me(me).state == Dead),
                "a packet with the wrong size is dropped and the next input still works");
+
+        // 입력을 보내지 않는 클라이언트도 상태를 받는다 (예전에는 입력에 대한 응답으로만 받았다)
+        {
+            GameSession &idle = *g_all[3];
+            const long long idle_before = idle.SnapshotsIn();
+            PollUntil([] { return false; }, 1000ms);
+            const long long got = idle.SnapshotsIn() - idle_before;
+            Report(got >= 20, "a client that sends no input still gets snapshots: " + std::to_string(got) + " in 1s");
+        }
 
         // 길이 10 방향 벡터로 1초 걸어도 정상 속도 (예전에는 10배).
         // 걷는 도중 몬스터에게 죽으면 거리를 잴 수 없으니 살아서 끝난 시도만 쓴다 (최대 3번)

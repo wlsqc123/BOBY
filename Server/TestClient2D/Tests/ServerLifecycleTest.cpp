@@ -117,12 +117,13 @@ bool StartGame(const std::vector<GameSession *> &group)
     }, 10000ms);
 }
 
-// 입력 1번을 보내고 스냅샷을 받을 때까지 기다린다
+// 입력 1번을 보내고, 서버가 그것을 반영한 뒤의 스냅샷을 받을 때까지 기다린다
+// (서버는 입력에 응답하지 않고 30Hz 로 보내므로 보낸 뒤 스냅샷 2개)
 bool Step(GameSession *s, const KeyInput &in = KeyInput{}, const Vector3 &look = Vector3{1, 0, 0})
 {
     const long long before = s->SnapshotsIn();
     s->SendInput(in, look, look, false);
-    return PollUntil([&] { return s->SnapshotsIn() > before; }, 5000ms);
+    return PollUntil([&] { return s->SnapshotsIn() >= before + 2; }, 5000ms);
 }
 
 bool ParseArgs(int argc, char **argv)
@@ -198,7 +199,7 @@ int main(int argc, char **argv)
                "4 more players join a separate lobby while room A is in game");
     }
     Report(StartGame(b), "room B: a second game starts alongside room A");
-    Report(Step(a[0]) && Step(b[0]), "both rooms answer input");
+    Report(Step(a[0]) && Step(b[0]), "both rooms send snapshots");
     {
         bool spawns = true;
         for (int i = 0; i < 4; ++i)
@@ -235,13 +236,12 @@ int main(int argc, char **argv)
             unaffected = unaffected && gone.state == Dead && gone.position.x == gone_pos.x &&
                          gone.position.z == gone_pos.z;
         }
-        // 남은 3명의 상태는 입력을 보내는 b[0] 의 스냅샷으로 본다
-        // (서버는 입력을 받을 때만 스냅샷을 보내므로, 입력을 보내지 않은 봇에게는 스냅샷이 없다)
+        // 남은 3명 각자가 받은 스냅샷으로 본다 (서버가 방 전체에 보내므로 입력을 보내지 않은 봇도 받는다)
         int alive = 0;
         for (auto *s : b)
         {
-            const auto &p = b[0]->Snapshot().players[s->MyIndex()];
-            alive += (p.status.healthPoints > 0 && p.state != Dead) ? 1 : 0;
+            const auto &p = s->Snapshot().players[s->MyIndex()];
+            alive += (s->HasSnapshot() && p.status.healthPoints > 0 && p.state != Dead) ? 1 : 0;
         }
         Report(unaffected && alive == 3,
                "the departed slot stays dead in place while reused; the other 3 players are unaffected");

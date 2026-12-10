@@ -7,9 +7,11 @@
 //  - 서버(LobbyMgr::process_packet)의 흐름을 따른다.
 //      1) 접속 후 첫 cs_lobby_packet            -> 서버: 로비 등록, sc_lobby_packet 브로드캐스트
 //      2) cs_lobby_packet(isReady)              -> 서버: sc_lobby_packet 응답
-//         4명 모두 Ready                         -> SC_LOBBY_TO_GAME_PACKET, SC_SET_ID_PACKET
-//      3) cs_ingame_packet (입력 1번)           -> sc_ingame_packet (스냅샷 1번)
-//      4) 게임 종료                              -> SC_GAME_TO_ENDING_PACKET
+//         4명 모두 Ready                         -> SC_LOBBY_TO_GAME_PACKET, SC_GAME_START_PACKET
+//      3) cs_ingame_packet (입력)                -> 응답 없음. 서버가 30Hz 로 SC_SNAPSHOT 을 보내고,
+//                                                  바뀔 때만 SC_OBJECT / SC_SHOT / SC_ITEM 을 보낸다
+//      4) 게임 종료                              -> SC_GAME_END_PACKET
+//  - 게임 패킷은 Common/GameState.h 의 GameStateBuilder 가 전체 상태(GameState)로 합친다.
 
 #include "ProtocolShim.h"
 #include "../../Common/RecvRingBuffer.h"
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -174,7 +177,7 @@ public:
         Log(ready ? "ready" : "not ready");
     }
 
-    // 게임 중 입력 1번. 서버는 받을 때마다 스냅샷 1개로 응답한다.
+    // 게임 중 입력 1번. 서버는 응답하지 않고, 상태는 서버 틱마다 스냅샷으로 온다.
     void SendInput(const KeyInput &input, const Vector3 &look, const Vector3 &camera_look, bool shoot)
     {
         if (state_ != SessionState::InGame)
@@ -228,11 +231,17 @@ public:
     bool Connected() const { return sock_ != kInvalidSocket; }
     bool Ready() const { return ready_; }
     WEAPON_TYPE Weapon() const { return weapon_; }
-    int MyIndex() const { return my_index_; } // sc_ingame_packet::players[] 에서 내 인덱스 (-1: 아직 모름)
+    int MyIndex() const { return my_index_; } // GameState::players[] 에서 내 인덱스 (-1: 아직 모름)
     bool HasLobby() const { return has_lobby_; }
     const sc_lobby_packet &Lobby() const { return lobby_; }
-    bool HasSnapshot() const { return has_snapshot_; }
-    const sc_ingame_packet &Snapshot() const { return snapshot_; }
+    bool HasSnapshot() const { return game_.HasSnapshot(); }
+    const GameState &Snapshot() const { return game_.State(); }
+    gamestate::GameStateBuilder &Game() { return game_; }
+    int LastSnapshotBytes() const { return game_.LastSnapshotBytes(); }
+    long long PacketsOfType(int type) const { return type >= 0 && type < kTypeSlots ? by_type_[type] : 0; }
+
+    // 패킷 테스터용: 보내거나 받은 패킷마다 불린다 (outgoing, 바이트, 길이)
+    std::function<void(bool, const unsigned char *, int)> onPacket;
     int PlayTime() const { return play_time_; }
     const std::string &LastError() const { return last_error_; }
     const std::deque<std::string> &Events() const { return events_; }
@@ -240,7 +249,7 @@ public:
     long long BytesIn() const { return bytes_in_; }
     long long BytesOut() const { return bytes_out_; }
     long long PacketsIn() const { return packets_in_; }
-    long long SnapshotsIn() const { return snapshots_in_; }
+    long long SnapshotsIn() const { return game_.Snapshots(); }
     long long InputsSent() const { return inputs_sent_; }
 
 private:
@@ -252,14 +261,18 @@ private:
         ready_ = false;
         my_index_ = -1;
         has_lobby_ = false;
-        has_snapshot_ = false;
+        game_.Reset();
         play_time_ = 0;
         last_error_.clear();
-        bytes_in_ = bytes_out_ = packets_in_ = snapshots_in_ = inputs_sent_ = 0;
+        bytes_in_ = bytes_out_ = packets_in_ = inputs_sent_ = 0;
+        for (auto &n : by_type_)
+            n = 0;
     }
 
     void Queue(const void *data, int len)
     {
+        if (onPacket)
+            onPacket(true, static_cast<const unsigned char *>(data), len);
         const char *p = static_cast<const char *>(data);
         out_.append(p, p + len);
     }
@@ -337,11 +350,13 @@ private:
         std::memcpy(&size, packet, sizeof(int));
         std::memcpy(&type, packet + sizeof(int), sizeof(int));
         ++packets_in_;
+        if (type >= 0 && type < kTypeSlots)
+            ++by_type_[type];
+        if (onPacket)
+            onPacket(false, packet, size);
 
-        switch (type)
+        if (type == SC_LOBBY_PACKET || type == SC_LOBBY_TO_GAME_PACKET)
         {
-        case SC_LOBBY_PACKET:
-        case SC_LOBBY_TO_GAME_PACKET:
             if (size != static_cast<int>(sizeof(sc_lobby_packet)))
                 return Fail("lobby packet with unexpected size");
             std::memcpy(&lobby_, packet, sizeof(lobby_));
@@ -357,36 +372,24 @@ private:
                 Log("entered lobby");
             }
             return true;
+        }
 
-        case SC_SET_ID_PACKET:
-        case SC_INGAME_PACKET:
-        case SC_GAME_TO_ENDING_PACKET:
+        if (gamestate::IsGamePacket(type))
         {
-            if (size != static_cast<int>(sizeof(sc_ingame_packet)))
-                return Fail("ingame packet with unexpected size");
-
-            if (type == SC_SET_ID_PACKET)
+            if (!game_.Apply(packet, size))
+                return Fail(game_.Error());
+            if (type == SC_GAME_START_PACKET)
             {
-                // 서버는 playerId 외의 필드를 채우지 않으므로 스냅샷으로 쓰지 않는다.
-                int id;
-                std::memcpy(&id, packet + offsetof(sc_ingame_packet, playerId), sizeof(int));
-                if (id < 0 || id >= MAX_NUM_PLAYER)
-                    return Fail("SET_ID with out-of-range player id");
-                my_index_ = id;
+                my_index_ = game_.MyIndex();
                 state_ = SessionState::InGame;
                 char msg[64];
-                std::snprintf(msg, sizeof(msg), "assigned player index %d", id);
+                std::snprintf(msg, sizeof(msg), "game start, my player index %d", my_index_);
                 Log(msg);
-                return true;
             }
-
-            std::memcpy(&snapshot_, packet, sizeof(snapshot_));
-            has_snapshot_ = true;
-            ++snapshots_in_;
-            if (type == SC_GAME_TO_ENDING_PACKET && state_ != SessionState::Ending)
+            else if (type == SC_GAME_END_PACKET && state_ != SessionState::Ending)
             {
                 state_ = SessionState::Ending;
-                play_time_ = snapshot_.playTime;
+                play_time_ = game_.State().playTime;
                 char msg[64];
                 std::snprintf(msg, sizeof(msg), "game ended, play time %d s", play_time_);
                 Log(msg);
@@ -394,14 +397,10 @@ private:
             return true;
         }
 
-        default:
-        {
-            char msg[64];
-            std::snprintf(msg, sizeof(msg), "ignored unknown packet type %d (%d bytes)", type, size);
-            Log(msg);
-            return true;
-        }
-        }
+        char msg[64];
+        std::snprintf(msg, sizeof(msg), "ignored unknown packet type %d (%d bytes)", type, size);
+        Log(msg);
+        return true;
     }
 
     bool Fail(const char *why)
@@ -434,9 +433,10 @@ private:
 
     bool has_lobby_ = false;
     sc_lobby_packet lobby_{};
-    bool has_snapshot_ = false;
-    sc_ingame_packet snapshot_{};
+    gamestate::GameStateBuilder game_;
     int play_time_ = 0;
+    static constexpr int kTypeSlots = 32;
+    long long by_type_[kTypeSlots] = {};
 
     std::string last_error_;
     std::deque<std::string> events_;
@@ -444,6 +444,5 @@ private:
     long long bytes_in_ = 0;
     long long bytes_out_ = 0;
     long long packets_in_ = 0;
-    long long snapshots_in_ = 0;
     long long inputs_sent_ = 0;
 };
