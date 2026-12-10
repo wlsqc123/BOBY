@@ -240,9 +240,14 @@ int main(int argc, char **argv)
             unaffected = unaffected && gone.state == Dead && gone.position.x == gone_pos.x &&
                          gone.position.z == gone_pos.z;
         }
+        // 남은 3명의 상태는 입력을 보내는 b[0] 의 스냅샷으로 본다
+        // (서버는 입력을 받을 때만 스냅샷을 보내므로, 입력을 보내지 않은 봇에게는 스냅샷이 없다)
         int alive = 0;
         for (auto *s : b)
-            alive += Me(s).status.healthPoints > 0 ? 1 : 0;
+        {
+            const auto &p = b[0]->Snapshot().players[s->MyIndex()];
+            alive += (p.status.healthPoints > 0 && p.state != Dead) ? 1 : 0;
+        }
         Report(unaffected && alive == 3,
                "the departed slot stays dead in place while reused; the other 3 players are unaffected");
     }
