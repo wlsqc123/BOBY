@@ -80,6 +80,8 @@ public:
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
     sc_lobby_packet get_packet(int r_id);
+    void broadcast_lobby(int r_id);                  // 방의 로비 상태를 방 안 모두에게 보낸다
+    void leave_room(int p_id, PL_STATE previous);    // 접속이 끊긴 플레이어를 로비 / 게임에서 뺀다
 
     void Update();
 

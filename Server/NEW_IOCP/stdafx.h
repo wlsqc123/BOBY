@@ -267,7 +267,8 @@ struct LOBBY_PLAYER_INFO
 
 struct LOBBY_ROOM
 {
-    vector<LOBBY_PLAYER_INFO> pl;
+    vector<LOBBY_PLAYER_INFO> pl; // 로비 순서대로 (게임 중에는 아직 남아 있는 플레이어)
+    bool inGame = false;          // 게임 중인 방에는 새 접속자를 넣지 않는다. 모두 나가면 false 로 돌아감
 };
 
 struct ZONE

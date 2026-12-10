@@ -35,8 +35,15 @@ private:
 
     float updateSeconds_ = 0.f; // 지금 Update 가 처리하는 시간 (지난 Update 이후, 최대 0.1초)
 
-    // 이 방의 플레이어 4명 (arr_player 전체가 아니라 방 안만 돌기 위해)
-    std::array<std::reference_wrapper<Player>, MAX_NUM_PLAYER> RoomPlayers() const;
+    // 게임 중 나간 플레이어. 그 슬롯(arr_player)은 새 접속자가 받을 수 있으므로 더 이상 읽지 않고,
+    // 스냅샷에는 나갈 때의 모습을 죽은 상태로 보낸다.
+    bool playerActive_[MAX_NUM_PLAYER] = {};
+    player_packet departed_[MAX_NUM_PLAYER];
+
+    // 이 방에 남아 있는 플레이어 (arr_player 전체가 아니라 방 안만 돌기 위해)
+    std::vector<std::reference_wrapper<Player>> RoomPlayers() const;
+    // 전체 플레이어 번호가 이 방에 남아 있는 플레이어인지 (몬스터 추적 대상 확인)
+    bool IsActivePlayer(int globalId) const;
 
     // 이동을 막는 박스: 벽, 난간, 그리고 지금 닫혀 있는 문 / 상자 / 레버
     std::vector<const mapdata::Aabb *> CollectBlockers() const;
@@ -63,6 +70,10 @@ public:
     Vector3 GetPositionToHeightMap(float x, float z, float addy) const;
 
     void InitGame(int id[4]);
+    // 게임 중 나간 플레이어를 뺀다. 남은 플레이어 수를 돌려준다.
+    int RemovePlayer(int globalId);
+    // 모두 나간 방을 멈춘다 (AI 스레드가 더 이상 Update 하지 않음). 다음 InitGame 으로 다시 쓴다.
+    void EndGame();
 
     void Update();
     void TracePlayer(int n_id);

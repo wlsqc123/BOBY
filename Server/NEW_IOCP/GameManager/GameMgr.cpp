@@ -195,6 +195,19 @@ void GameMgr::InitGame(int id[4])
             const int p_id = playerIds[i];
             Player &pl = arr_player[p_id];
             pl.id = p_id;
+            playerActive_[i] = true;
+
+            // 이전 게임(같은 슬롯의 이전 접속자 포함)의 능력치 버프, 아이템, 탄 상태가 남지 않게 초기화
+            pl.status = player_status();
+            pl.pl_items.clear();
+            pl.activeItem = ItemEmpty;
+            pl.currentItem = ItemEmpty;
+            pl.reloadEnable = false;
+            for (auto &b : pl.bullet)
+            {
+                b.isInUse = false;
+                b.type = NoneType;
+            }
 
             const mapdata::Vec2 spawn = map.playerSpawns[i];
             Vector3 pos(spawn.x, world_->GroundY(spawn.x, spawn.z, map.physics.playerHeightOffset), spawn.z);
@@ -402,11 +415,67 @@ void GameMgr::InitGame(int id[4])
     isRunning = true;
 }
 
-std::array<std::reference_wrapper<Player>, MAX_NUM_PLAYER> GameMgr::RoomPlayers() const
+std::vector<std::reference_wrapper<Player>> GameMgr::RoomPlayers() const
 {
-    static_assert(MAX_NUM_PLAYER == 4, "RoomPlayers lists the room's players one by one");
-    return {{std::ref(arr_player[playerIds[0]]), std::ref(arr_player[playerIds[1]]),
-             std::ref(arr_player[playerIds[2]]), std::ref(arr_player[playerIds[3]])}};
+    std::vector<std::reference_wrapper<Player>> players;
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i])
+            players.push_back(std::ref(arr_player[playerIds[i]]));
+    return players;
+}
+
+bool GameMgr::IsActivePlayer(int globalId) const
+{
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i] && playerIds[i] == globalId)
+            return true;
+    return false;
+}
+
+int GameMgr::RemovePlayer(int globalId)
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    int remaining = 0;
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+    {
+        if (playerActive_[i] && playerIds[i] == globalId)
+        {
+            // 나갈 때의 모습을 남겨 두고 (죽은 상태로) 슬롯을 놓는다
+            const Player &pl = arr_player[globalId];
+            player_packet gone{};
+            gone.id = static_cast<unsigned short>(i);
+            gone.position = pl.CurPos;
+            gone.lookDirection = pl.pl_look;
+            gone.cameraLook = pl.cam_look;
+            gone.status.healthPoints = 0;
+            gone.status.maxHealthPoints = pl.status.maxhp;
+            gone.status.attackSpeed = pl.status.attackSpeed;
+            gone.state = Dead;
+            gone.currentItem = ItemEmpty;
+            departed_[i] = gone;
+            playerActive_[i] = false;
+        }
+        remaining += playerActive_[i] ? 1 : 0;
+    }
+    // 나간 플레이어를 쫓던 몬스터는 멈춘다
+    for (auto &npc : npc_)
+    {
+        if (npc.destPl == globalId && (npc.state == Hit || npc.state == Attacking))
+        {
+            npc.state = NoneState;
+            npc.isAttack = false;
+            npc.attackPacketEnable = false;
+        }
+    }
+    return remaining;
+}
+
+void GameMgr::EndGame()
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    isRunning = false;
+    for (bool &active : playerActive_)
+        active = false;
 }
 
 std::vector<const mapdata::Aabb *> GameMgr::CollectBlockers() const
@@ -618,7 +687,7 @@ void GameMgr::Update()
 void GameMgr::TracePlayer(int n_id)
 {
     int p_id = npc_[n_id].destPl;
-    if (arr_player[p_id].status.hp <= 0)
+    if (!IsActivePlayer(p_id) || arr_player[p_id].status.hp <= 0)
     {
         npc_[n_id].state = NoneState;
         return;
@@ -658,6 +727,13 @@ void GameMgr::TracePlayer(int n_id)
 void GameMgr::AttackPlayer(int n_id)
 {
     int p_id = npc_[n_id].destPl;
+    if (!IsActivePlayer(p_id)) // 대상이 게임에서 나감
+    {
+        npc_[n_id].state = NoneState;
+        npc_[n_id].isAttack = false;
+        npc_[n_id].attackPacketEnable = false;
+        return;
+    }
 
     if (0 < arr_player[p_id].status.hp && chrono::system_clock::now() - npc_[n_id].time_last_attack >
         chrono::milliseconds(npc_[n_id].coolTime) && npc_[n_id].isAttack)
@@ -1136,7 +1212,8 @@ void GameMgr::FindCollideObject(int p_id)
             }
             if (npc_[object_id].destPl != p_id)
             {
-                if (Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
+                if (!IsActivePlayer(npc_[object_id].destPl) ||
+                    Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
                     npc_[object_id].CurPos, arr_player[npc_[object_id].destPl].CurPos))
                 {
                     npc_[object_id].destPl = p_id;
@@ -1278,7 +1355,8 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
                 }
                 if (npc_[object_id].destPl != p_id)
                 {
-                    if (Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
+                    if (!IsActivePlayer(npc_[object_id].destPl) ||
+                        Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
                         npc_[object_id].CurPos, arr_player[npc_[object_id].destPl].CurPos))
                     {
                         npc_[object_id].destPl = p_id;
@@ -1410,6 +1488,13 @@ sc_ingame_packet GameMgr::GetPacket(sc_ingame_packet packet) const
 
     for (int i = 0; i < MAX_NUM_PLAYER; ++i)
     {
+        if (!playerActive_[i])
+        {
+            // 게임에서 나간 플레이어: 나갈 때의 모습 (죽은 상태)
+            sc_packet.players[i] = departed_[i];
+            sc_packet.players[i].zoneNumber = currentZoneLevel_;
+            continue;
+        }
         const int id = playerIds[i];
 
         sc_packet.players[i].position = arr_player[id].CurPos;

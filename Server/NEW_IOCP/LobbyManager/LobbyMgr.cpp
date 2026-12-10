@@ -2,6 +2,7 @@
 #include "iostream"
 #include "MSWSock.h"
 #include "WS2tcpip.h"
+#include <algorithm>
 
 LobbyMgr::LobbyMgr():
     retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), user_id{}, db_buf{},
@@ -156,7 +157,12 @@ void LobbyMgr::disconnect(int p_id)
             pl.m_state = PLST_FREE;
     }
     if (previous != PLST_CLOSING)
+    {
         cout << "player " << p_id << " disconnected" << endl;
+        // 처음 끊길 때 한 번만: 로비 / 게임에서 뺀다
+        if (previous == PLST_INLOBBY || previous == PLST_INGAME)
+            leave_room(p_id, previous);
+    }
 }
 
 void LobbyMgr::display_error(const char *msg, int err_no)
@@ -300,31 +306,30 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 
         // 플레이어 닉네임을 받아서 저장 (길이 제한, NUL 보장)
         CopyName(arr_player[p_id].name, cspacket->name);
-        int r_id = 0; // room id를 찾아야 함
+
+        // 방 배정: 사람이 기다리는 방을 먼저 채우고, 없으면 빈 방 (게임 중인 방은 제외)
+        const int r_id = get_new_room_id(p_id);
+        if (r_id < 0)
+        {
+            cout << "no free room for player " << p_id << ", disconnect" << endl;
+            disconnect(p_id);
+            break;
+        }
 
         arr_player[p_id].r_id = r_id;
         arr_player[p_id].id = p_id;
+        arr_player[p_id].ready = false;
         DB_get_time(arr_player[p_id].name);
 
-        if (arr_lobby[r_id].pl.size() < MAX_NUM_PLAYER)
-        {
-            LOBBY_PLAYER_INFO info;
-            CopyName(info.name, arr_player[p_id].name);
-            info.ready = false;
-            info.id = p_id;
-            arr_lobby[r_id].pl.emplace_back(info);
-
-            sc_lobby_packet packet;
-
-            packet = get_packet(r_id);
-
-            for (auto &au : arr_lobby[r_id].pl)
-            {
-                do_send(au.id, &packet);
-            } // 다른 플레이어에게 접속을 알려야함. 미구현. 패킷에는 포함되어 있음.
-        }
-
+        LOBBY_PLAYER_INFO info;
+        CopyName(info.name, arr_player[p_id].name);
+        info.ready = false;
+        info.id = p_id;
+        arr_lobby[r_id].pl.emplace_back(info);
         arr_player[p_id].m_state = PLST_INLOBBY;
+
+        // 방 안 모두에게 새 로비 상태를 알린다
+        broadcast_lobby(r_id);
         break;
     }
     case PLST_INLOBBY:
@@ -345,42 +350,42 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         entry->ready = ready;
         arr_player[p_id].ready = ready;
         arr_player[p_id].wp_type = ValidWeapon(cspacket->weaponType);
-        scpacket = get_packet(r_id);
 
-        if (arr_lobby[r_id].pl.size() == MAX_NUM_PLAYER &&
-            arr_lobby[r_id].pl[0].ready == true && arr_lobby[r_id].pl[1].ready == true
-            && arr_lobby[r_id].pl[2].ready == true && arr_lobby[r_id].pl[3].ready == true)
+        bool all_ready = arr_lobby[r_id].pl.size() == MAX_NUM_PLAYER;
+        for (const auto &info : arr_lobby[r_id].pl)
+            all_ready = all_ready && info.ready;
+
+        if (!all_ready)
         {
-            cout << " all ready " << endl;
-            scpacket.type = SC_LOBBY_TO_GAME_PACKET;
-
-            int id[MAX_NUM_PLAYER] = {arr_lobby[r_id].pl[0].id, arr_lobby[r_id].pl[1].id,
-                                      arr_lobby[r_id].pl[2].id, arr_lobby[r_id].pl[3].id};
-
-
-            int count = 0;
-
-            for (auto &au : arr_lobby[r_id].pl)
-            {
-                do_send(au.id, &scpacket);
-
-                arr_player[au.id].m_state = PLST_INGAME;
-
-                sc_ingame_packet set_id_packet;
-                set_id_packet.playerId = count;
-                set_id_packet.type = SC_SET_ID_PACKET;
-                set_id_packet.size = sizeof(sc_ingame_packet);
-                do_send(au.id, &set_id_packet);
-                cout << "send set_id_packet: " << au.id << endl;
-
-                ++count;
-            }
-
-            arr_game[r_id].InitGame(id); // 시작 시각(startTime)도 InitGame 이 방 락 안에서 기록
+            broadcast_lobby(r_id); // Ready 상태를 방 안 모두에게
+            break;
         }
-        else
-            do_send(p_id, &scpacket);
 
+        // 게임 시작: 상태를 먼저 바꾸고 게임을 초기화한 뒤 알린다. (알리는 중에 송신이 실패해
+        // 누가 끊겨도, 초기화된 게임에서 정상적으로 빠지게 하려고)
+        cout << "room " << r_id << ": all ready, game start" << endl;
+        int id[MAX_NUM_PLAYER];
+        for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        {
+            id[i] = arr_lobby[r_id].pl[i].id;
+            arr_player[id[i]].m_state = PLST_INGAME;
+        }
+        arr_lobby[r_id].inGame = true;
+        arr_game[r_id].InitGame(id); // 시작 시각(startTime)도 InitGame 이 방 락 안에서 기록
+
+        scpacket = get_packet(r_id);
+        scpacket.type = SC_LOBBY_TO_GAME_PACKET;
+        for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        {
+            do_send(id[i], &scpacket);
+
+            sc_ingame_packet set_id_packet;
+            set_id_packet.playerId = i;
+            set_id_packet.type = SC_SET_ID_PACKET;
+            set_id_packet.size = sizeof(sc_ingame_packet);
+            do_send(id[i], &set_id_packet);
+            cout << "send set_id_packet: " << id[i] << endl;
+        }
         break;
     }
     case PLST_INGAME:
@@ -426,7 +431,59 @@ int LobbyMgr::get_new_player_id(SOCKET p_socket)
 
 int LobbyMgr::get_new_room_id(int p_id)
 {
-    return -1;
+    // 1) 사람이 기다리는 방 (가장 많이 찬 방부터)  2) 빈 방. 게임 중인 방은 제외.
+    int best = -1;
+    for (int r = 0; r < MAX_ROOM; ++r)
+    {
+        const LOBBY_ROOM &room = arr_lobby[r];
+        if (room.inGame || room.pl.size() >= MAX_NUM_PLAYER)
+            continue;
+        if (best < 0 || room.pl.size() > arr_lobby[best].pl.size())
+            best = r;
+    }
+    return best;
+}
+
+void LobbyMgr::broadcast_lobby(int r_id)
+{
+    sc_lobby_packet packet = get_packet(r_id);
+    // 보내다가 실패해 누가 목록에서 빠져도 안전하도록 id 를 먼저 복사한다
+    std::vector<int> ids;
+    for (const auto &info : arr_lobby[r_id].pl)
+        ids.push_back(info.id);
+    for (int id : ids)
+        do_send(id, &packet);
+}
+
+void LobbyMgr::leave_room(int p_id, PL_STATE previous)
+{
+    const int r_id = arr_player[p_id].r_id;
+    if (r_id < 0 || r_id >= MAX_ROOM)
+        return;
+    LOBBY_ROOM &room = arr_lobby[r_id];
+    auto &pl = room.pl;
+    pl.erase(std::remove_if(pl.begin(), pl.end(), [p_id](const LOBBY_PLAYER_INFO &info) { return info.id == p_id; }),
+             pl.end());
+    arr_player[p_id].r_id = -1;
+
+    if (previous == PLST_INLOBBY)
+    {
+        // 로비에서 나감: 남은 사람에게 새 로비 상태
+        broadcast_lobby(r_id);
+    }
+    else if (previous == PLST_INGAME)
+    {
+        // 게임에서 나감: 게임에서 빼고, 아무도 안 남았으면 방을 비워 다시 쓸 수 있게 한다
+        const int remaining = arr_game[r_id].RemovePlayer(p_id);
+        cout << "room " << r_id << ": player " << p_id << " left the game, " << remaining << " remaining" << endl;
+        if (remaining == 0)
+        {
+            arr_game[r_id].EndGame();
+            pl.clear();
+            room.inGame = false;
+            cout << "room " << r_id << ": empty, ready for a new game" << endl;
+        }
+    }
 }
 
 sc_lobby_packet LobbyMgr::get_packet(int r_id)
@@ -465,6 +522,9 @@ void LobbyMgr::Update()
             if (chrono::system_clock::now() - p.currentUpdateTime > 16ms)
                 p.Update();
         }
+        // 쉬지 않고 돌면 CPU 코어 하나를 계속 100% 쓴다. Update 는 16ms 간격이고 이동은 시간 기반이라
+        // 잠깐 쉬어도 게임 속도는 같다.
+        this_thread::sleep_for(1ms);
     }
 }
 
