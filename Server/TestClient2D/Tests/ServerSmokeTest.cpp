@@ -10,6 +10,9 @@
 //  5. 북쪽 바깥 벽에 막힌 뒤 비스듬히 밀면 벽을 따라 미끄러짐
 //  6. 이동 후 높이가 지형 + playerHeightOffset (중력, 오르막)
 //  7. 이동이 시간 기반인지: 입력을 30Hz 로 보내든 60Hz 로 보내든 1초에 같은 거리(초당 속도)를 감
+//  8. 동시 부하: 봇 4개가 60Hz 로 동시에 이동, 사격하고 몬스터가 쫓아와 공격하는 동안
+//     모든 입력에 응답이 오고, HP 0 인데 살아 있는 몬스터가 어떤 스냅샷에도 없음
+//     (워커 스레드와 AI 스레드가 같은 방을 동시에 고치던 경합의 증상)
 // 출력의 "SMOKE:" 줄은 CI 가 annotation 으로 남긴다.
 
 #include "GameSession.h"
@@ -306,6 +309,91 @@ int main(int argc, char **argv)
             const bool grounded = OnGround(me, &detail); // detail 을 채운 뒤 메시지를 만든다
             Report(grounded, "on the ground after sliding: " + detail);
         }
+    }
+
+    // 8. 동시 부하
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto duration = 8s;
+        long long sent[4] = {0, 0, 0, 0};
+        long long base[4];
+        for (int i = 0; i < 4; ++i)
+            base[i] = g_all[i]->SnapshotsIn();
+        long long snapshots_checked = 0, zombies = 0;
+        int tick = 0;
+        auto next = start;
+        while (std::chrono::steady_clock::now() - start < duration)
+        {
+            for (int i = 0; i < 4; ++i)
+            {
+                GameSession &s = *g_all[i];
+                if (!s.HasSnapshot())
+                    continue;
+                const auto &snap = s.Snapshot();
+                const auto &pos = snap.players[s.MyIndex()].position;
+                // 가장 가까운 살아 있는 몬스터를 조준해서 쏜다
+                int target = -1;
+                float best = 1e30f;
+                for (int n = 0; n < MAX_NUM_OBJECT; ++n)
+                {
+                    const auto &npc = snap.npcs[n];
+                    if (npc.healthPoints <= 0)
+                        continue;
+                    const float dx = npc.position.x - pos.x, dz = npc.position.z - pos.z;
+                    if (dx * dx + dz * dz < best)
+                    {
+                        best = dx * dx + dz * dz;
+                        target = n;
+                    }
+                }
+                Vector3 aim{1, 0, 0};
+                if (target >= 0)
+                {
+                    const auto &t = snap.npcs[target].position;
+                    float ax = t.x - pos.x, ay = t.y - (pos.y + 20.f), az = t.z - pos.z;
+                    const float len = std::sqrt(ax * ax + ay * ay + az * az);
+                    if (len > 1e-3f)
+                        aim = Vector3{ax / len, ay / len, az / len};
+                }
+                KeyInput in;
+                // 방 번호 0 은 동쪽으로 걸어가 시작방 앞 몬스터(0번 구역)에게 다가간다. 나머지는 제자리에서 사격.
+                in.Key_W = s.MyIndex() == 0;
+                s.SendInput(in, Vector3{1, 0, 0}, aim, tick % 3 == 0);
+                ++sent[i];
+            }
+            ++tick;
+            next += 16ms;
+            while (std::chrono::steady_clock::now() < next)
+            {
+                for (auto *s : g_all)
+                    s->Poll();
+                std::this_thread::sleep_for(1ms);
+            }
+            // 받은 스냅샷마다 검사: HP 0 인 몬스터는 반드시 Dead 상태여야 한다
+            for (auto *s : g_all)
+            {
+                if (!s->HasSnapshot())
+                    continue;
+                ++snapshots_checked;
+                for (const auto &npc : s->Snapshot().npcs)
+                    if (npc.healthPoints <= 0 && npc.state != Dead)
+                        ++zombies;
+            }
+        }
+        const bool answered = PollUntil([&] {
+            for (int i = 0; i < 4; ++i)
+                if (g_all[i]->SnapshotsIn() - base[i] < sent[i])
+                    return false;
+            return true;
+        }, 5000ms);
+        long long total_sent = sent[0] + sent[1] + sent[2] + sent[3];
+        int killed = 0;
+        for (const auto &npc : me.Snapshot().npcs)
+            killed += npc.healthPoints <= 0 ? 1 : 0;
+        Report(answered, "concurrent load: " + std::to_string(total_sent) +
+                             " inputs from 4 bots in 8s, every input answered with a snapshot");
+        Report(zombies == 0, "no monster with hp 0 outside the Dead state (" + std::to_string(snapshots_checked) +
+                                 " snapshots checked, " + std::to_string(killed) + " monsters dead at the end)");
     }
 
     for (auto *s : g_all)
