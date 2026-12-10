@@ -94,11 +94,13 @@ jobs:
         shell: pwsh
         run: |
           $serverDir = Resolve-Path 'package/BOBY-windows-x64/server'
-          $srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -WorkingDirectory $serverDir -PassThru `
+          # 러너에서 9000 번 포트를 다른 프로그램이 쓰는 경우가 있어서 잘 안 쓰는 포트로 띄운다
+          $port = 47900
+          $srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -ArgumentList "$port" -WorkingDirectory $serverDir -PassThru `
                  -RedirectStandardOutput server-out.log -RedirectStandardError server-err.log
           Start-Sleep -Seconds 3
           $smoke = Get-ChildItem build-testclient -Recurse -Filter ServerSmokeTest.exe | Select-Object -First 1
-          & $smoke.FullName --map Common/Map/boby_map.json 2>&1 | Tee-Object smoke.log
+          & $smoke.FullName --map Common/Map/boby_map.json --port $port 2>&1 | Tee-Object smoke.log
           $code = $LASTEXITCODE
           $alive = -not $srv.HasExited
           if ($alive) { Stop-Process -Id $srv.Id -Force }

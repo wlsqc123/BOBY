@@ -2,6 +2,7 @@
 #include "LobbyManager/LobbyMgr.h"
 #include "iostream"
 #include <MSWSock.h>
+#include <cstdlib>
 
 using namespace std;
 using namespace chrono;
@@ -23,6 +24,14 @@ void lobby(HANDLE h_iocp, SOCKET l_socket)
 
 int main(int argc, char *argv[])
 {
+    // 포트: 첫 번째 인자 (생략하면 SERVERPORT). 테스트에서 다른 포트로 띄울 때 사용
+    const int port = argc > 1 ? atoi(argv[1]) : SERVERPORT;
+    if (port <= 0 || port > 65535)
+    {
+        cout << "usage: TCPServer [port]  (default " << SERVERPORT << ")" << endl;
+        return 1;
+    }
+
     WSADATA WSAData;
     WSAStartup(MAKEWORD(2, 2), &WSAData);
 
@@ -33,10 +42,22 @@ int main(int argc, char *argv[])
     SOCKADDR_IN serverAddr;
     memset(&serverAddr, 0, sizeof(SOCKADDR_IN));
     serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(SERVERPORT);
+    serverAddr.sin_port = htons(static_cast<u_short>(port));
     serverAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY);
-    bind(listenSocket, (struct sockaddr *)&serverAddr, sizeof(SOCKADDR_IN));
-    listen(listenSocket, SOMAXCONN);
+    // 포트를 이미 다른 프로그램이 쓰고 있으면 bind 가 실패한다. 예전에는 검사하지 않아서
+    // 접속을 하나도 받지 못하는 서버가 "Accept Error" 만 찍고 계속 떠 있었다.
+    if (bind(listenSocket, (struct sockaddr *)&serverAddr, sizeof(SOCKADDR_IN)) == SOCKET_ERROR)
+    {
+        cout << "bind to port " << port << " failed, WSA error " << WSAGetLastError()
+             << " (10048 = port already in use)" << endl;
+        return 1;
+    }
+    if (listen(listenSocket, SOMAXCONN) == SOCKET_ERROR)
+    {
+        cout << "listen failed, WSA error " << WSAGetLastError() << endl;
+        return 1;
+    }
+    cout << "listening on port " << port << endl;
 
     EX_OVER accept_over;
     accept_over.m_op = OP_ACCEPT;
@@ -49,7 +70,10 @@ int main(int argc, char *argv[])
     {
         int err_num = WSAGetLastError();
         if (err_num != WSA_IO_PENDING)
-            cout << "Accept Error" << endl;
+        {
+            cout << "AcceptEx failed, WSA error " << err_num << endl;
+            return 1;
+        }
     }
 
     // Connect to DB
