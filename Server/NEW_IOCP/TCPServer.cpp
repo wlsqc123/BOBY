@@ -14,9 +14,9 @@ using namespace chrono;
 LobbyMgr lobby_mgr;
 HANDLE h_iocp;
 
-void AI()
+void AI(int index, int count)
 {
-    lobby_mgr.Update();
+    lobby_mgr.Update(index, count);
 }
 
 void lobby(HANDLE h_iocp, SOCKET l_socket)
@@ -27,13 +27,16 @@ void lobby(HANDLE h_iocp, SOCKET l_socket)
 
 int main(int argc, char *argv[])
 {
-    // 사용법: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet]
+    // 사용법: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N]
     //  port             : 생략하면 SERVERPORT. 테스트에서 다른 포트로 띄울 때 사용
     //  --cheats         : 디버그 치트 키(B/N 순간이동, M 공격력 500)를 켠다. 기본은 꺼짐
     //  --stats file     : 1초마다 계측 값(틱 시간, 접속자, 송수신량)을 CSV 로 기록 (부하 테스트용)
     //  --stats-interval : 콘솔에 "[stats]" 줄을 찍는 간격(초). 기본 5
     //  --quiet          : 접속 종료마다 찍는 줄을 끈다 (부하 테스트용)
+    //  --tick-threads N : 방 갱신(게임 로직 + 스냅샷)을 나눠 맡을 스레드 수. 기본: CPU 코어 수 - 1 (1~8)
     int port = SERVERPORT;
+    const unsigned cores = thread::hardware_concurrency();
+    int tick_threads = (std::max)(1, (std::min)(8, static_cast<int>(cores) - 1));
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -46,16 +49,20 @@ int main(int argc, char *argv[])
             g_stats.reportSeconds = (std::max)(1, atoi(argv[++i]));
         else if (arg == "--quiet")
             lobby_mgr.quietDisconnects = true;
+        else if (arg == "--tick-threads" && has_value)
+            tick_threads = (std::max)(1, (std::min)(64, atoi(argv[++i])));
         else
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
     }
-    cout << "capacity: " << MAX_USERS << " players, " << MAX_ROOM << " rooms" << endl;
+    cout << "capacity: " << MAX_USERS << " players, " << MAX_ROOM << " rooms; " << tick_threads << " tick thread(s) on "
+         << cores << " cores" << endl;
+    g_stats.tickThreads = tick_threads;
     if (GameMgr::cheatsEnabled)
         cout << "debug cheats enabled (B/N warp, M damage)" << endl;
 
@@ -121,12 +128,14 @@ int main(int argc, char *argv[])
     for (int i = 0; i < 1; ++i)
         worker_threads.emplace_back(lobby, h_iocp, listenSocket);
 
-    thread AI_thread{AI};
+    vector<thread> tick_thread_list;
+    for (int i = 0; i < tick_threads; ++i)
+        tick_thread_list.emplace_back(AI, i, tick_threads);
 
     for (auto &th : worker_threads)
         th.join();
-
-    AI_thread.join();
+    for (auto &th : tick_thread_list)
+        th.join();
 
     closesocket(listenSocket);
     WSACleanup();

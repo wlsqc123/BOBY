@@ -82,7 +82,7 @@ public:
     void broadcast_lobby(int r_id);                  // 방의 로비 상태를 방 안 모두에게 보낸다
     void leave_room(int p_id, PL_STATE previous);    // 접속이 끊긴 플레이어를 로비 / 게임에서 뺀다
 
-    void Update();
+    void Update(int thread_index = 0, int thread_count = 1); // 틱 스레드 하나 (방을 thread_count 개로 나눠 맡음)
 
     array<GameMgr, MAX_ROOM> arr_game;
     bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)

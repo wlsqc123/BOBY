@@ -135,6 +135,14 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
 
+      # 비교용: 같은 러너에서 틱 스레드 1개(예전 구조)로 같은 스트레스 테스트
+      - name: Stress test baseline (1 tick thread)
+        id: stress_single
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (1 tick thread)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --tick-threads 1' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
+
       - uses: actions/upload-artifact@v4
         if: always() && steps.load.outcome != 'skipped'
         with:
@@ -146,6 +154,9 @@ jobs:
             stress-server.csv
             stress-client.csv
             stress-report.md
+            stress1-server.csv
+            stress1-client.csv
+            stress1-report.md
             LoadTest.exe.log
             server-47902.log
             server-47903.log
@@ -192,9 +203,10 @@ jobs:
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
+            'Stress1Thread' = '${{ steps.stress_single.outcome }}'
           }
           # 스트레스 테스트는 한계를 찾는 용도라 실패로 치지 않는다 (결과 표만 남김)
-          $failed = @($results.GetEnumerator() | Where-Object { $_.Key -ne 'StressTest' -and $_.Value -ne 'success' })
+          $failed = @($results.GetEnumerator() | Where-Object { $_.Key -notlike 'Stress*' -and $_.Value -ne 'success' })
           $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
           Write-Output "::notice title=MSVC builds and smoke test::$line"
           if ($failed.Count -gt 0) { exit 1 }

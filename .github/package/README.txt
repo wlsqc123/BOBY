@@ -35,6 +35,7 @@ veles\Veles.exe             3D 클라이언트 (Debug)
 동접 부하 / 스트레스 테스트 (testclient\LoadTest.exe)
 ----------------------------------------------------
 1. 서버를 계측과 함께 실행:  server\TCPServer.exe 9000 --stats server.csv --quiet
+   (--tick-threads N: 방 갱신을 나눠 맡을 스레드 수. 기본은 CPU 코어 수 - 1)
 2. 다른 창에서:
    - 고정 부하:   LoadTest.exe --clients 400 --duration 60
    - 스트레스:    LoadTest.exe --step 200 --max 2000 --step-seconds 15 --server-stats ..\server\server.csv --report stress.md

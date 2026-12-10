@@ -1,5 +1,6 @@
 #include "../stdafx.h"
 #include <limits>
+#include <random>
 #include "Mathf.h"
 
 const float Mathf::epsilon{std::numeric_limits<float>::epsilon()};
@@ -69,9 +70,19 @@ float Mathf::MoveTowards(float current, float target, float max_delta)
     return current + max_delta;
 }
 
+namespace
+{
+// 방 갱신을 여러 스레드가 나눠 하므로 스레드마다 따로 가진 난수 생성기를 쓴다 (rand() 의 공유 상태를 피함)
+std::mt19937 &Rng()
+{
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    return rng;
+}
+} // namespace
+
 float Mathf::RandF()
 {
-    return static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
+    return std::uniform_real_distribution<float>(0.f, 1.f)(Rng());
 }
 
 // Returns random float in [a, b).
@@ -82,5 +93,5 @@ float Mathf::RandF(float a, float b)
 
 int Mathf::RandF(int a, int b)
 {
-    return a + rand() % ((b - a) + 1);
+    return std::uniform_int_distribution<int>(a, b)(Rng());
 }

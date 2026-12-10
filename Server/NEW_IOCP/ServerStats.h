@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 #ifdef _MSC_VER
@@ -31,14 +32,19 @@ public:
     int reportSeconds = 5;   // 콘솔 출력 간격
     std::string csvPath;     // 비어 있지 않으면 1초마다 한 줄씩
 
-    // AI 스레드: 틱 하나의 처리 시간
-    void RecordTick(double ms, int running_rooms)
+    // 틱 스레드: 자기 몫의 방을 한 번 도는 데 걸린 시간. 틱 스레드가 여러 개면 모두 여기에 모인다
+    // (예산은 스레드마다 16.7ms 이므로 p99 / 최대가 곧 가장 바쁜 스레드의 값이다)
+    void RecordTick(int thread_index, double ms, int running_rooms)
     {
+        std::lock_guard<std::mutex> lg(tickLock_);
         tickMs_.push_back(ms);
-        runningRooms_ = running_rooms;
+        if (thread_index >= 0 && thread_index < kMaxTickThreads)
+            roomsByThread_[thread_index] = running_rooms;
     }
 
-    // AI 스레드: 1초마다 부른다. users 는 접속 중인 플레이어 수 (부른 쪽이 센다)
+    int tickThreads = 1; // 리포트에 함께 적는다
+
+    // 0번 틱 스레드가 1초마다 부른다. users 는 접속 중인 플레이어 수 (부른 쪽이 센다)
     template <class CountUsers> void MaybeReport(CountUsers count_users)
     {
         const auto now = std::chrono::steady_clock::now();
@@ -57,9 +63,14 @@ public:
         Snapshot s;
         s.time = std::chrono::duration<double>(now - start_).count();
         s.users = count_users();
-        s.rooms = runningRooms_;
-        Summarize(tickMs_, s);
-        tickMs_.clear();
+        {
+            std::lock_guard<std::mutex> lg(tickLock_);
+            s.rooms = 0;
+            for (int r : roomsByThread_)
+                s.rooms += r;
+            Summarize(tickMs_, s);
+            tickMs_.clear();
+        }
         s.packetsIn = Rate(packetsIn, prevPacketsIn_, secs);
         s.kbIn = Rate(bytesIn, prevBytesIn_, secs) / 1024.0;
         s.packetsOut = Rate(packetsOut, prevPacketsOut_, secs);
@@ -73,10 +84,10 @@ public:
         worst_.overruns += s.overruns;
         if (++secondsSinceReport_ >= reportSeconds)
         {
-            std::printf("[stats] t=%.0fs users %d rooms %d | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
+            std::printf("[stats] t=%.0fs users %d rooms %d (%d tick threads) | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
                         "max %.2f, over 16.7ms: %lld) | in %.0f pkt/s %.1f KB/s | out %.0f pkt/s %.1f KB/s | "
                         "send pending %lld, failed %lld | accepted %lld, disconnected %lld, full %lld\n",
-                        s.time, s.users, s.rooms, s.tickAvg, s.tickP99, s.tickMax, worst_.tickP99, worst_.tickMax,
+                        s.time, s.users, s.rooms, tickThreads, s.tickAvg, s.tickP99, s.tickMax, worst_.tickP99, worst_.tickMax,
                         worst_.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut, s.pending, sendFailures.load(),
                         accepts.load(), disconnects.load(), rejectedFull.load());
             std::fflush(stdout);
@@ -158,8 +169,10 @@ private:
         std::fflush(csv_);
     }
 
+    static constexpr int kMaxTickThreads = 64;
+    std::mutex tickLock_;
     std::vector<double> tickMs_;
-    int runningRooms_ = 0;
+    int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;
     std::chrono::steady_clock::time_point start_, lastSecond_;
     long long prevPacketsIn_ = 0, prevBytesIn_ = 0, prevPacketsOut_ = 0, prevBytesOut_ = 0;

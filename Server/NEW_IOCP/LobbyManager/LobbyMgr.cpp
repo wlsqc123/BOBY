@@ -518,36 +518,43 @@ sc_lobby_packet LobbyMgr::get_packet(int r_id)
     return packet;
 }
 
-void LobbyMgr::Update()
+void LobbyMgr::Update(int thread_index, int thread_count)
 {
-    // 서버 틱: 60Hz 고정 간격. 방마다 게임을 한 틱 진행하고(Tick), 그 방에서 나갈 패킷을 보낸다.
-    // 스냅샷은 Tick 이 2틱마다(30Hz) 만든다. 패킷은 방 락 밖에서 보낸다.
+    // 서버 틱: 60Hz 고정 간격. 틱 스레드가 여러 개면 방을 나눠 맡는다 (방 번호 % thread_count == thread_index).
+    // 방마다 락(GameMgr::roomLock_)이 있고 방끼리는 상태를 공유하지 않으므로 서로 다른 스레드가 동시에 돌려도 된다.
+    // 맵, 길찾기 격자는 읽기 전용이고 길찾기 버퍼와 난수 생성기는 스레드마다 따로 있다.
+    // 스냅샷은 Tick 이 2틱마다(30Hz) 만든다. 패킷은 방 락 밖에서 보낸다 (do_send 는 플레이어 락으로 보호).
     constexpr auto kTick = chrono::microseconds(1000000 / 60);
     auto next = chrono::steady_clock::now();
     while (true)
     {
         const auto tick_start = chrono::steady_clock::now();
         int running = 0;
-        for (auto &game : arr_game)
+        for (int r = thread_index; r < MAX_ROOM; r += thread_count)
         {
+            GameMgr &game = arr_game[r];
             if (!game.isRunning)
                 continue;
             ++running;
             for (auto &packet : game.Tick())
                 do_send(packet.playerId, packet.bytes.data());
         }
-        // 계측: 방 전체를 한 번 도는 데 걸린 시간 (게임 로직 + 패킷 생성 + WSASend). 16.7ms 를 넘으면 틱이 밀린다.
-        g_stats.RecordTick(chrono::duration<double, std::milli>(chrono::steady_clock::now() - tick_start).count(),
+        // 계측: 이 스레드 몫의 방을 한 번 도는 데 걸린 시간 (게임 로직 + 패킷 생성 + WSASend). 16.7ms 를 넘으면 틱이 밀린다.
+        g_stats.RecordTick(thread_index,
+                           chrono::duration<double, std::milli>(chrono::steady_clock::now() - tick_start).count(),
                            running);
-        g_stats.MaybeReport([this] {
-            int users = 0;
-            for (auto &pl : arr_player)
-            {
-                lock_guard<mutex> gl{pl.m_slock};
-                users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
-            }
-            return users;
-        });
+        if (thread_index == 0)
+        {
+            g_stats.MaybeReport([this] {
+                int users = 0;
+                for (auto &pl : arr_player)
+                {
+                    lock_guard<mutex> gl{pl.m_slock};
+                    users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
+                }
+                return users;
+            });
+        }
 
         next += kTick;
         const auto now = chrono::steady_clock::now();
