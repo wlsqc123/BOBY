@@ -16,7 +16,24 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    - 봇 3개가 같이 접속해서 바로 Ready 합니다
    - 로비에서 Space 로 Ready 하면 4명이 모두 Ready 되어 게임이 시작됩니다
    - 이동 WASD, 조준/사격 마우스, 재장전 R, 확대/축소 휠, 종료 Esc
-   - 옵션: TestClient2D.exe --ip 127.0.0.1 --port 9000 --name me --bots 3 --weapon rifle|sniper|shotgun
+   - 옵션: TestClient2D.exe --ip 127.0.0.1 --port 9000 --name me --bots 3 --weapon rifle|sniper|shotgun [--tester]
+   - V: 몬스터 감지 범위 표시, F2: 패킷 테스터 창
+
+패킷 테스터 (TestClient2D 에서 F2, 또는 --tester 로 시작)
+------------------------------------------------------
+- 주고받은 패킷을 시간순으로 보여 줍니다. 줄을 고르면 아래에 필드와 16진수가 나옵니다.
+  스냅샷(초당 30개)은 기본으로 숨깁니다. "Snapshots" 를 켜면 보입니다.
+- 보내기: 템플릿을 고르면 16진수가 채워지고, 고쳐서 Send. 목록의 패킷을 더블클릭하면 그 패킷이 채워집니다.
+  "Fix size" 를 끄면 크기 필드가 틀린 패킷을 일부러 보낼 수 있습니다 (서버 검증 확인용).
+- "Manual" 을 켜면 이 클라이언트의 자동 입력을 멈춰서, 테스터로 보낸 패킷만 서버에 갑니다.
+- "Record" (기본 켜짐): testclient 폴더에 packet_log_<시각>.txt 로 계속 기록합니다. "Save" 는 지금 목록을 저장합니다.
+
+게임 중 패킷 흐름
+-----------------
+- 게임 시작 때 한 번 SC_GAME_START (내 번호, 몬스터와 오브젝트의 처음 상태)
+- 서버가 30Hz 로 방 전체에 SC_SNAPSHOT (플레이어, 바뀐 몬스터만, 날아가는 투사체만. 보통 250~400 바이트)
+- 바뀔 때만 SC_OBJECT (문, 상자), SC_SHOT (맞은 곳), SC_ITEM (아이템 획득), 끝날 때 SC_GAME_END
+- 클라이언트 입력(CS_INGAME / CS_SHOOT)에는 응답하지 않습니다. 맵의 변하지 않는 정보는 보내지 않습니다.
 
 방과 접속
 ---------
