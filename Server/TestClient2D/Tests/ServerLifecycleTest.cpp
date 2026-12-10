@@ -119,11 +119,13 @@ bool StartGame(const std::vector<GameSession *> &group)
 
 // 입력 1번을 보내고, 서버가 그것을 반영한 뒤의 스냅샷을 받을 때까지 기다린다
 // (서버는 입력에 응답하지 않고 30Hz 로 보내므로 보낸 뒤 스냅샷 2개)
+// 소켓에 쌓여 있던 예전 스냅샷을 먼저 읽고, 그때의 서버 틱보다 2 이상 뒤의 스냅샷을 기다린다.
 bool Step(GameSession *s, const KeyInput &in = KeyInput{}, const Vector3 &look = Vector3{1, 0, 0})
 {
-    const long long before = s->SnapshotsIn();
+    s->Poll();
+    const unsigned int base = s->ServerTick();
     s->SendInput(in, look, look, false);
-    return PollUntil([&] { return s->SnapshotsIn() >= before + 2; }, 5000ms);
+    return PollUntil([&] { return s->ServerTick() >= base + 2; }, 5000ms);
 }
 
 bool ParseArgs(int argc, char **argv)

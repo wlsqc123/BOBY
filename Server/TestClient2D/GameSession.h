@@ -238,6 +238,7 @@ public:
     const GameState &Snapshot() const { return game_.State(); }
     gamestate::GameStateBuilder &Game() { return game_; }
     int LastSnapshotBytes() const { return game_.LastSnapshotBytes(); }
+    unsigned int ServerTick() const { return game_.State().tick; } // 마지막으로 받은 스냅샷의 서버 틱
     long long PacketsOfType(int type) const { return type >= 0 && type < kTypeSlots ? by_type_[type] : 0; }
 
     // 패킷 테스터용: 보내거나 받은 패킷마다 불린다 (outgoing, 바이트, 길이)

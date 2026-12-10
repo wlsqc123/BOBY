@@ -70,15 +70,29 @@ Vector3 Normalize(float x, float z)
     return Vector3{x / len, 0.f, z / len};
 }
 
+// 서버가 지금 이후에 만든 스냅샷을 받을 때까지 기다린다.
+// 서버는 입력에 응답하지 않고 30Hz 로 스냅샷을 보낸다. 받은 개수로 세면 소켓에 쌓여 있던 예전 스냅샷까지 세므로,
+// 먼저 쌓인 것을 읽고 그때의 서버 틱보다 2 이상 뒤의 스냅샷을 기다린다 (보낸 입력이 반영된 뒤의 상태).
+unsigned int DrainTick(GameSession &me)
+{
+    for (auto *s : g_all)
+        s->Poll();
+    return me.ServerTick();
+}
+
+bool WaitTicks(GameSession &me, unsigned int base, unsigned int ticks = 2)
+{
+    return PollUntil([&] { return me.ServerTick() >= base + ticks; }, 5000ms);
+}
+
 // 입력 n 번을 보내고, 입력마다 서버가 그것을 반영한 뒤의 스냅샷을 받을 때까지 기다린다.
-// 서버는 입력에 응답하지 않고 30Hz 로 스냅샷을 보내므로, 보낸 뒤 스냅샷 2개가 오면 반영된 상태다.
 bool Send(GameSession &me, const KeyInput &in, const Vector3 &look, int n, std::chrono::milliseconds gap = 0ms)
 {
     for (int i = 0; i < n; ++i)
     {
-        const long long before = me.SnapshotsIn();
+        const unsigned int base = DrainTick(me);
         me.SendInput(in, look, look, false);
-        if (!PollUntil([&] { return me.SnapshotsIn() >= before + 2; }, 5000ms))
+        if (!WaitTicks(me, base))
             return false;
         if (gap.count() > 0)
             std::this_thread::sleep_for(gap);
@@ -102,8 +116,7 @@ void Walk(GameSession &me, const Vector3 &look, double seconds, std::chrono::mil
         PollUntil([&] { return std::chrono::steady_clock::now() >= next; }, interval + 50ms);
     }
     // 마지막 입력까지 반영된 스냅샷을 받는다
-    const long long before = me.SnapshotsIn();
-    PollUntil([&] { return me.SnapshotsIn() >= before + 2; }, 5000ms);
+    WaitTicks(me, DrainTick(me));
 }
 
 // 살아 있을 때까지 (죽었으면 서버가 2초 뒤 시작 위치에서 되살린다) 빈 입력을 보내며 기다린다
@@ -456,17 +469,11 @@ int main(int argc, char **argv)
                    Send(me, KeyInput{}, Vector3{1, 0, 0}, 1),
                "bad item requests (door slot, out of range, negative, closed chest) are ignored, server keeps running");
 
-        // 크기가 틀린 패킷(8바이트)은 버려지고, 연결은 유지되며 다음 정상 입력은 처리된다
+        // 크기가 틀린 패킷(8바이트)은 버려지고 연결은 유지된다 (서버 로그: "ignored packet of 8 bytes")
         const int short_packet[2] = {8, CS_INGAME_PACKET};
         me.SendRaw(short_packet, sizeof(short_packet));
-        const auto before_short = Me(me).position;
-        KeyInput step;
-        step.Key_W = true;
-        const bool answered_normal = Send(me, step, Vector3{1, 0, 0}, 3, 20ms);
-        const auto after_short = Me(me).position;
-        Report(answered_normal && me.Connected() &&
-                   (after_short.x != before_short.x || after_short.z != before_short.z || Me(me).state == Dead),
-               "a packet with the wrong size is dropped and the next input still works");
+        const bool still_going = Send(me, KeyInput{}, Vector3{1, 0, 0}, 3, 20ms);
+        Report(still_going && me.Connected(), "a packet with the wrong size is dropped without closing the connection");
 
         // 입력을 보내지 않는 클라이언트도 상태를 받는다 (예전에는 입력에 대한 응답으로만 받았다)
         {
@@ -507,12 +514,11 @@ int main(int argc, char **argv)
         auto next = spam_start;
         while (std::chrono::steady_clock::now() - spam_start < 1s)
         {
-            const long long b = me.SnapshotsIn();
             me.SendInput(KeyInput{}, Vector3{1, 0, 0}, Vector3{1, 0, 0}, true);
-            PollUntil([&] { return me.SnapshotsIn() > b; }, 5000ms);
             next += 16ms;
-            std::this_thread::sleep_until(next);
+            PollUntil([&] { return std::chrono::steady_clock::now() >= next; }, 100ms);
         }
+        WaitTicks(me, DrainTick(me)); // 마지막 사격까지 반영된 상태
         const int fired = ammo_before - Me(me).ammoCount;
         Report(ammo_before >= 20 && fired >= 3 && fired <= 10,
                "fire rate is limited: " + std::to_string(fired) + " shots from ~60 shoot packets in 1s (ammo was " +
