@@ -29,8 +29,8 @@
 #pragma comment(lib, "MSWSock.lib")
 
 constexpr int MAX_AMMO = 0;
-constexpr int MAX_USERS = 1000; // 동시 접속 상한 (부하 테스트용으로 400 -> 1000)
-constexpr int MAX_ROOM = 250;   // 방 상한 (4명씩, MAX_USERS / 4)
+constexpr int MAX_USERS = 2000; // 동시 접속 상한 (스트레스 테스트용으로 400 -> 2000)
+constexpr int MAX_ROOM = 500;   // 방 상한 (4명씩, MAX_USERS / 4)
 
 constexpr float PLAYER_SPEED = 10;
 

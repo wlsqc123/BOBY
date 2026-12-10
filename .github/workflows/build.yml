@@ -94,6 +94,7 @@ jobs:
           # 서버, 2D 클라이언트가 같이 읽는 맵 (실행 파일 기준 ../Map/ 에서 찾음)
           Copy-Item 'Common/Map/boby_map.json', 'Common/Map/map1.raw' "$pkg/Map"
           Copy-Built 'TestClient2D.exe' 'build-testclient' "$pkg/testclient"
+          Copy-Built 'LoadTest.exe' 'build-testclient' "$pkg/testclient"
           Copy-Built 'Veles.exe' 'Veles' "$pkg/veles"
           Copy-Item '.github/package/README.txt' $pkg
           Get-ChildItem -Recurse $pkg | ForEach-Object { Write-Output "$($_.FullName.Substring((Resolve-Path package).Path.Length)) $($_.Length)" }
@@ -123,7 +124,16 @@ jobs:
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv'
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
+
+      # 스트레스 테스트: 봇을 200명씩 늘려 가며 (최대 2000) 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
+      # 한계를 찾는 것이 목적이라 빌드 실패로 치지 않는다. 단계별 표는 실행 요약(Summary)과 annotation 에 남긴다.
+      - name: Stress test (Release server, +200 clients per step)
+        id: stress
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.load.outcome != 'skipped'
@@ -132,8 +142,13 @@ jobs:
           path: |
             load-server.csv
             load-client.csv
+            load-report.md
+            stress-server.csv
+            stress-client.csv
+            stress-report.md
             LoadTest.exe.log
             server-47902.log
+            server-47903.log
           if-no-files-found: warn
           retention-days: 30
 
@@ -176,8 +191,10 @@ jobs:
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
+            'StressTest'   = '${{ steps.stress.outcome }}'
           }
-          $failed = @($results.GetEnumerator() | Where-Object { $_.Value -ne 'success' })
+          # 스트레스 테스트는 한계를 찾는 용도라 실패로 치지 않는다 (결과 표만 남김)
+          $failed = @($results.GetEnumerator() | Where-Object { $_.Key -ne 'StressTest' -and $_.Value -ne 'success' })
           $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
           Write-Output "::notice title=MSVC builds and smoke test::$line"
           if ($failed.Count -gt 0) { exit 1 }

@@ -134,7 +134,7 @@ private:
             std::printf("[stats] cannot write %s\n", csvPath.c_str());
             return;
         }
-        std::fprintf(csv_, "time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
+        std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects\n");
         std::fflush(csv_);
     }
@@ -143,7 +143,12 @@ private:
     {
         if (!csv_)
             return;
-        std::fprintf(csv_, "%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld\n", s.time, s.users,
+        // unix_ms: 다른 프로그램(LoadTest)이 자기 측정 구간과 맞춰 볼 수 있게 벽시계 시각도 적는다
+        const long long unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld\n", unix_ms, s.time,
+                     s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load());
         std::fflush(csv_);

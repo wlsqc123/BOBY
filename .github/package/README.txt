@@ -32,6 +32,19 @@ veles\Veles.exe             3D 클라이언트 (Debug)
 - "Manual" 을 켜면 이 클라이언트의 자동 입력을 멈춰서, 테스터로 보낸 패킷만 서버에 갑니다.
 - "Record" (기본 켜짐): testclient 폴더에 packet_log_<시각>.txt 로 계속 기록합니다. "Save" 는 지금 목록을 저장합니다.
 
+동접 부하 / 스트레스 테스트 (testclient\LoadTest.exe)
+----------------------------------------------------
+1. 서버를 계측과 함께 실행:  server\TCPServer.exe 9000 --stats server.csv --quiet
+2. 다른 창에서:
+   - 고정 부하:   LoadTest.exe --clients 400 --duration 60
+   - 스트레스:    LoadTest.exe --step 200 --max 2000 --step-seconds 15 --server-stats ..\server\server.csv --report stress.md
+     봇을 200명씩 늘려 가며 단계마다 15초씩 재고, 기준(가장 느린 클라이언트 스냅샷 25/s, 간격 p99 100ms,
+     입력 지연 p99 150ms, 서버 틱 p99 16.7ms)을 처음 넘는 단계에서 멈춥니다 (--keep-going 이면 끝까지).
+   - 단계마다 표 한 줄: 클라이언트 수, 스냅샷 속도, 간격, 입력 지연, 서버 틱 시간, 서버 송신량, 봇 루프 시간
+     (봇 루프 p99 가 5ms 를 넘으면 봇 쪽 CPU 가 부족한 것이라 그 단계의 값은 실제보다 나쁘게 나옵니다)
+   - 서버와 봇을 다른 PC 에서 돌리려면 --ip 서버주소
+3. 서버 최대 인원은 2000명 (방 500개) 입니다.
+
 게임 중 패킷 흐름
 -----------------
 - 게임 시작 때 한 번 SC_GAME_START (내 번호, 몬스터와 오브젝트의 처음 상태)

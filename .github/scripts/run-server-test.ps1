@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)][string]${Title},
     [string]$ServerDir = 'server',                # package 안의 서버 폴더 (server: Release, server-debug: Debug)
     [string]$ServerArgs = '',                     # 서버에 더 넘길 인자 (예: --stats stats.csv --quiet)
-    [string]$TestArgs = ''                        # 테스트 프로그램에 더 넘길 인자
+    [string]$TestArgs = '',                       # 테스트 프로그램에 더 넘길 인자
+    [string]$Report = ''                          # 테스트가 만든 마크다운 표: 실행 요약(Summary)과 annotation 에 남긴다
 )
 
 $serverDir = Resolve-Path "package/BOBY-windows-x64/$ServerDir"
@@ -34,6 +35,11 @@ $roomLines = ($serverLines | Where-Object { $_ -match 'room |disconnected|left t
 if ($roomLines) { Write-Output "::notice title=${Title} server rooms::$roomLines" }
 $statLines = ($serverLines | Where-Object { $_ -match '^\[stats\]' } | Select-Object -Last 20) -join '%0A'
 if ($statLines) { Write-Output "::notice title=${Title} server stats::$statLines" }
+if ($Report -and (Test-Path $Report)) {
+    Get-Content $Report | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+    $table = (Get-Content $Report | Where-Object { $_ -match '^\|' }) -join '%0A'
+    Write-Output "::notice title=${Title} table::$table"
+}
 $resultLine = Get-Content "$Test.log" | Where-Object { $_ -match '^RESULT ' } | Select-Object -Last 1
 if ($resultLine) { Write-Output "::notice title=${Title} result::$resultLine" }
 $serverTail = ($serverLines | Select-Object -Last 15) -join '%0A'
