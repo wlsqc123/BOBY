@@ -677,6 +677,11 @@ void DrawHud(HDC dc, const View &v)
         y += 18;
     }
 
+    if (g_me->LastLatencyMs() >= 0)
+    {
+        Text(dc, 10, y, dim, L"Input delay %.0f ms (input sent -> applied in a snapshot)", g_me->LastLatencyMs());
+        y += 16;
+    }
     Text(dc, 10, y, dim, L"Snapshots/s %d (%d B each)   In %.1f KB/s, %.1f KB total   Out %.1f KB   Inputs %lld   Zoom %.2f",
          g_snapshotsPerSec, g_me->LastSnapshotBytes(), g_bytesPerSec / 1024.0, g_me->BytesIn() / 1024.0,
          g_me->BytesOut() / 1024.0, g_me->InputsSent(), v.zoom);

@@ -156,6 +156,7 @@ struct Player
     float fallSpeed = 0.f;                                 // 초당 낙하 속도
     float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
     float shotBudget = 1.f;                                // 쏠 수 있는 탄 수 (공격 간격마다 1 씩 쌓임, 최대 2)
+    unsigned int lastInputSeq = 0;                         // 마지막으로 반영한 입력 번호 (스냅샷으로 돌려줌)
 
     BoundingOrientedBox OOBB;
 };

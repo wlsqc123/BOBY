@@ -25,6 +25,11 @@ if(WIN32)
     add_executable(ServerLifecycleTest Tests/ServerLifecycleTest.cpp)
     target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
+
+    # 동접 부하 테스트: 봇 수백 개로 실제 서버(Release)에 접속해 스냅샷 속도, 간격, 입력 지연을 잰다
+    add_executable(LoadTest Tests/LoadTest.cpp)
+    target_include_directories(LoadTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(LoadTest PRIVATE ws2_32)
 else()
     # Linux / macOS: 서버 없이 돌아가는 테스트만 빌드
     find_package(Threads REQUIRED)
@@ -35,6 +40,11 @@ else()
     target_link_libraries(GameSessionTest PRIVATE Threads::Threads)
     target_compile_options(GameSessionTest PRIVATE -UNDEBUG) # assert 사용
     add_test(NAME GameSessionTest COMMAND GameSessionTest)
+
+    # 부하 테스트 도구 (서버가 필요해서 ctest 에는 넣지 않고 빌드만 확인)
+    add_executable(LoadTest Tests/LoadTest.cpp)
+    target_include_directories(LoadTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(LoadTest PRIVATE Threads::Threads)
 
     # 패킷 테스터 핵심: 패킷 해석, 16진수, 템플릿, 파일 기록
     add_executable(PacketLogTest Tests/PacketLogTest.cpp)

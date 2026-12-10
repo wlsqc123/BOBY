@@ -32,6 +32,10 @@ foreach ($f in ($lines | Where-Object { $_ -like 'FAIL*' })) { Write-Output "::e
 $serverLines = Get-Content $log -ErrorAction SilentlyContinue
 $roomLines = ($serverLines | Where-Object { $_ -match 'room |disconnected|left the game|empty' } | Select-Object -Last 25) -join '%0A'
 if ($roomLines) { Write-Output "::notice title=${Title} server rooms::$roomLines" }
+$statLines = ($serverLines | Where-Object { $_ -match '^\[stats\]' } | Select-Object -Last 20) -join '%0A'
+if ($statLines) { Write-Output "::notice title=${Title} server stats::$statLines" }
+$resultLine = Get-Content "$Test.log" | Where-Object { $_ -match '^RESULT ' } | Select-Object -Last 1
+if ($resultLine) { Write-Output "::notice title=${Title} result::$resultLine" }
 $serverTail = ($serverLines | Select-Object -Last 15) -join '%0A'
 if (-not $alive) { Write-Output "::error title=Server exited during ${Title}::$serverTail" }
 Write-Output "::notice title=${Title} server log (tail)::$serverTail"

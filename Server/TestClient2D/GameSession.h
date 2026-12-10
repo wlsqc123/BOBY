@@ -16,6 +16,7 @@
 #include "ProtocolShim.h"
 #include "../../Common/RecvRingBuffer.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <ws2tcpip.h>
@@ -191,6 +193,8 @@ public:
         p.lookDirection = look;
         p.cameraLook = camera_look;
         p.item.doSend = false;
+        p.inputSeq = ++input_seq_;
+        sent_at_[input_seq_ % kSeqWindow] = Clock::now();
         Queue(&p, sizeof(p));
         ++inputs_sent_;
     }
@@ -239,6 +243,16 @@ public:
     gamestate::GameStateBuilder &Game() { return game_; }
     int LastSnapshotBytes() const { return game_.LastSnapshotBytes(); }
     unsigned int ServerTick() const { return game_.State().tick; } // 마지막으로 받은 스냅샷의 서버 틱
+
+    // 측정 (부하 테스트, HUD)
+    //  - 입력 지연: 입력을 보낸 뒤 그 입력이 반영된 스냅샷(lastInputSeq)을 받기까지 (ms)
+    //  - 스냅샷 간격: 스냅샷이 도착한 시각의 차이 (ms). 서버 틱이 밀리면 커진다
+    // 꺼낸 쪽이 비운다 (쌓이기만 하지 않게 measure 를 켠 경우에만 모은다)
+    bool measure = false;
+    bool quiet = false; // 켜면 상태 변화 로그를 콘솔에 찍지 않는다 (부하 테스트: 봇 수백 개)
+    std::vector<double> &LatencySamples() { return latency_samples_; }
+    std::vector<double> &SnapshotGaps() { return snapshot_gaps_; }
+    double LastLatencyMs() const { return last_latency_ms_; }
     long long PacketsOfType(int type) const { return type >= 0 && type < kTypeSlots ? by_type_[type] : 0; }
 
     // 패킷 테스터용: 보내거나 받은 패킷마다 불린다 (outgoing, 바이트, 길이)
@@ -258,6 +272,11 @@ private:
     {
         ring_.Reset();
         out_.clear();
+        input_seq_ = acked_seq_ = 0;
+        last_latency_ms_ = -1.0;
+        has_last_snapshot_ = false;
+        latency_samples_.clear();
+        snapshot_gaps_.clear();
         state_ = SessionState::Disconnected;
         ready_ = false;
         my_index_ = -1;
@@ -379,6 +398,8 @@ private:
         {
             if (!game_.Apply(packet, size))
                 return Fail(game_.Error());
+            if (type == SC_SNAPSHOT_PACKET)
+                MeasureSnapshot();
             if (type == SC_GAME_START_PACKET)
             {
                 my_index_ = game_.MyIndex();
@@ -404,6 +425,29 @@ private:
         return true;
     }
 
+    using Clock = std::chrono::steady_clock;
+    static constexpr unsigned int kSeqWindow = 256;
+
+    void MeasureSnapshot()
+    {
+        const auto now = Clock::now();
+        if (measure && has_last_snapshot_)
+            snapshot_gaps_.push_back(std::chrono::duration<double, std::milli>(now - last_snapshot_at_).count());
+        last_snapshot_at_ = now;
+        has_last_snapshot_ = true;
+
+        if (my_index_ < 0)
+            return;
+        const unsigned int seq = game_.State().lastInputSeq[my_index_];
+        if (seq > acked_seq_ && seq <= input_seq_ && input_seq_ - seq < kSeqWindow)
+        {
+            last_latency_ms_ = std::chrono::duration<double, std::milli>(now - sent_at_[seq % kSeqWindow]).count();
+            if (measure)
+                latency_samples_.push_back(last_latency_ms_);
+            acked_seq_ = seq;
+        }
+    }
+
     bool Fail(const char *why)
     {
         last_error_ = why;
@@ -414,8 +458,11 @@ private:
     void Log(const char *msg)
     {
         std::string line = "[" + tag_ + "] " + msg;
-        std::printf("%s\n", line.c_str());
-        std::fflush(stdout);
+        if (!quiet)
+        {
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+        }
         events_.push_back(line);
         while (events_.size() > 8)
             events_.pop_front();
@@ -435,6 +482,12 @@ private:
     bool has_lobby_ = false;
     sc_lobby_packet lobby_{};
     gamestate::GameStateBuilder game_;
+    unsigned int input_seq_ = 0, acked_seq_ = 0;
+    Clock::time_point sent_at_[kSeqWindow];
+    Clock::time_point last_snapshot_at_;
+    bool has_last_snapshot_ = false;
+    double last_latency_ms_ = -1.0;
+    std::vector<double> latency_samples_, snapshot_gaps_;
     int play_time_ = 0;
     static constexpr int kTypeSlots = 32;
     long long by_type_[kTypeSlots] = {};

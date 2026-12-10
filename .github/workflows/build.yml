@@ -115,6 +115,28 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
+      # 동접 부하 테스트: Release 서버에 봇 400개 (방 100개) 를 60초 동안 붙인다.
+      # 서버는 [stats] 줄(틱 시간, 송수신량)과 CSV, 봇은 스냅샷 속도 / 간격 / 입력 지연을 남긴다.
+      # 같은 러너에서 서버와 봇이 CPU 를 나눠 쓰므로 절대 성능이 아니라 변경 전후 비교용이다.
+      - name: Load test (Release server, 400 clients)
+        id: load
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv'
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.load.outcome != 'skipped'
+        with:
+          name: load-test-results
+          path: |
+            load-server.csv
+            load-client.csv
+            LoadTest.exe.log
+            server-47902.log
+          if-no-files-found: warn
+          retention-days: 30
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -150,6 +172,7 @@ jobs:
             'TestClient2D' = '${{ steps.testclient.outcome }}'
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
+            'LoadTest'     = '${{ steps.load.outcome }}'
           }
           $failed = @($results.GetEnumerator() | Where-Object { $_.Value -ne 'success' })
           $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '

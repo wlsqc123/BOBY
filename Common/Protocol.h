@@ -225,6 +225,7 @@ struct net_player
     short ammoCount;
     unsigned char isReloading;
     unsigned char reserved;
+    unsigned int lastInputSeq; // 서버가 마지막으로 반영한 이 플레이어의 입력 번호 (입력 지연 측정, 클라이언트 예측용)
 };
 
 // 스냅샷의 몬스터 한 마리 (지난 스냅샷과 달라진 몬스터만 들어간다)
@@ -306,6 +307,7 @@ struct cs_ingame_packet
     Vector3 lookDirection;
     Vector3 cameraLook;
     CS_ITEM item;
+    unsigned int inputSeq; // 클라이언트가 붙이는 입력 번호 (1부터 증가). 스냅샷의 lastInputSeq 로 돌아온다
 };
 
 struct lobby_info

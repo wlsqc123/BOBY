@@ -262,6 +262,7 @@ void GameMgr::InitGame(int id[4])
             pl.lavaDamage = 0.f;
             pl.lastMoveTime = now;
             pl.shotBudget = 1.f;
+            pl.lastInputSeq = 0;
             pl.status.hp = pl.status.maxhp = 100;
 
             ApplyWeaponStats(pl);
@@ -950,6 +951,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
             }
         }
     } queue_events{this, p_id};
+    arr_player[p_id].lastInputSeq = cs_packet->inputSeq; // 이 입력이 반영된 스냅샷에서 클라이언트가 지연을 잰다
 
     for (int i = 0; i < 5; ++i)
     {
@@ -1641,6 +1643,7 @@ net_player GameMgr::NetPlayer(int slot) const
     n.state = pl.state;
     n.ammoCount = pl.status.ammo;
     n.isReloading = pl.reloadEnable ? 1 : 0;
+    n.lastInputSeq = pl.lastInputSeq;
     return n;
 }
 

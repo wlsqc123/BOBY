@@ -24,6 +24,7 @@ struct GameState
     int zoneNumber;
     int playTime; // 게임이 끝났을 때 (초)
     unsigned int tick; // 마지막으로 받은 스냅샷의 서버 틱
+    unsigned int lastInputSeq[MAX_NUM_PLAYER]; // 서버가 반영한 플레이어별 마지막 입력 번호
 };
 
 namespace gamestate
@@ -197,6 +198,7 @@ private:
             p.ammoCount = n.ammoCount;
             p.isReloading = n.isReloading != 0;
             p.zoneNumber = h.zoneNumber;
+            state_.lastInputSeq[i] = n.lastInputSeq;
         }
 
         const unsigned char *cur = packet + sizeof(h);

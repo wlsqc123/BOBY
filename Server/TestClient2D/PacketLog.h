@@ -450,7 +450,7 @@ inline std::vector<unsigned char> MakeTemplate(int kind, const std::string &name
     lobby.weaponType = weapon;
 
     cs_ingame_packet in;
-    std::memset(&in, 0, sizeof(in));
+    std::memset(static_cast<void *>(&in), 0, sizeof(in));
     in.size = sizeof(in);
     in.type = CS_INGAME_PACKET;
     in.playerId = my_index < 0 ? 0 : my_index;
