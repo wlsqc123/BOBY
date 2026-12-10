@@ -12,7 +12,7 @@ private:
     const mapdata::World *world_;
 
     // 이 방의 게임 상태(몬스터, 오브젝트, 구역, 투사체, 방 안 플레이어의 게임 필드)를 지키는 락.
-    // IOCP 워커 스레드(InitGame, ProcessPacket, GetPacket)와 AI 스레드(Update)가 같은 방을
+    // IOCP 워커 스레드(InitGame, ProcessPacket, RemovePlayer)와 AI 스레드(Tick)가 같은 방을
     // 동시에 고치지 않게 한다. 이 네 진입점에서만 잡고, 안에서 부르는 함수들은 다시 잡지 않는다.
     mutable std::mutex roomLock_;
 
@@ -39,6 +39,33 @@ private:
     // 스냅샷에는 나갈 때의 모습을 죽은 상태로 보낸다.
     bool playerActive_[MAX_NUM_PLAYER] = {};
     player_packet departed_[MAX_NUM_PLAYER];
+
+    // ---- 보낼 패킷 (방 락 안에서 쌓고, AI 스레드가 Tick 에서 꺼내 락 밖에서 보낸다)
+    struct QueuedPacket
+    {
+        int slot; // 0~3: 그 플레이어에게만, -1: 방 안 모두
+        std::vector<unsigned char> bytes;
+    };
+    std::vector<QueuedPacket> outbox_;
+    unsigned int tickCount_ = 0;    // 게임 로직 틱 (60Hz)
+    unsigned int snapshotTick_ = 0; // 보낸 스냅샷 번호
+    bool endSent_ = false;
+    // 마지막으로 보낸 몬스터 / 오브젝트 상태. 바뀐 것만 보내려고 비교한다.
+    net_npc lastNpcs_[MAX_NUM_OBJECT];
+    InteractionPacket lastObjects_[MAX_NUM_INTERACTION];
+
+    template <class T> void Queue(int slot, const T &packet)
+    {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(&packet);
+        outbox_.push_back(QueuedPacket{slot, std::vector<unsigned char>(p, p + sizeof(T))});
+    }
+    int SlotOf(int globalId) const; // 방 안 번호 (없으면 -1)
+    net_npc NetNpc(int n_id) const;
+    InteractionPacket ObjectState(int i) const;
+    net_player NetPlayer(int slot) const;
+    void QueueGameStart();
+    void QueueChangesAndSnapshot();
+    void UpdateLocked();
 
     // 이 방에 남아 있는 플레이어 (arr_player 전체가 아니라 방 안만 돌기 위해)
     std::vector<std::reference_wrapper<Player>> RoomPlayers() const;
@@ -81,7 +108,15 @@ public:
     // 모두 나간 방을 멈춘다 (AI 스레드가 더 이상 Update 하지 않음). 다음 InitGame 으로 다시 쓴다.
     void EndGame();
 
-    void Update();
+    // AI 스레드가 60Hz 로 부른다: 게임을 한 틱 진행하고, 2틱마다 (30Hz) 스냅샷을 만든다.
+    // 보낼 패킷을 (전체 플레이어 번호, 바이트) 로 돌려준다. 보내는 것은 부른 쪽이 방 락 밖에서 한다.
+    struct Outgoing
+    {
+        int playerId;
+        std::vector<unsigned char> bytes;
+    };
+    std::vector<Outgoing> Tick();
+    void Update(); // 게임 로직 한 틱 (테스트용, Tick 이 안에서 부른다)
     void TracePlayer(int n_id);
     void AttackPlayer(int n_id);
 
@@ -102,7 +137,6 @@ public:
     static void SetItem(int id, ITEM_TYPE item);
 
 
-    sc_ingame_packet GetPacket(sc_ingame_packet packet) const;
     static XMFLOAT3 GetPlayerPosition(int id);
     static XMFLOAT3 GetPlayerLook(int id);
     static XMFLOAT3 GetPlayerCameraLook(int id);

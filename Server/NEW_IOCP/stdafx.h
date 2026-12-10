@@ -16,6 +16,7 @@
 
 #include "_pack.h"
 #include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
+#include "../../Common/GameState.h"      // 게임 중 패킷 (스냅샷 만들기)
 #include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
 #include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
 #include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)

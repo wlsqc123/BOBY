@@ -58,7 +58,6 @@ public:
     SOCKADDR_IN clientaddr;
 
     cs_ingame_packet CSpacket;
-    sc_ingame_packet SCpacket;
 
     mutex rm_l;
 

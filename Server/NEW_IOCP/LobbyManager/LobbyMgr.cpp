@@ -7,7 +7,7 @@
 LobbyMgr::LobbyMgr():
     retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), user_id{}, db_buf{},
     user_time(0), henv(nullptr), hdbc(nullptr), retcode(0), szUser_Name{}, dUser_time(0), dUser_level(0), ip_addr{},
-    clientaddr(), CSpacket(), SCpacket()
+    clientaddr(), CSpacket()
 {
     for (int i = 0; i < MAX_USERS; ++i)
     {
@@ -215,6 +215,9 @@ void LobbyMgr::do_recv(int key)
 
 void LobbyMgr::do_send(int p_id, void *p)
 {
+    // 워커 스레드(로비)와 AI 스레드(게임 패킷)가 모두 부른다. 상태 확인과 WSASend 를 플레이어 락 안에서 해서
+    // disconnect 가 소켓을 닫는 것과 겹치지 않게 한다 (WSASend 는 겹친 I/O 라 바로 돌아온다).
+    lock_guard<mutex> gl{arr_player[p_id].m_slock};
     // 끊긴(또는 끊는 중인) 슬롯에는 보내지 않는다
     const PL_STATE state = arr_player[p_id].m_state;
     if (state == PLST_FREE || state == PLST_CLOSING)
@@ -235,10 +238,12 @@ void LobbyMgr::do_send(int p_id, void *p)
         int err_no = WSAGetLastError();
         if (WSA_IO_PENDING != err_no)
         {
-            // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다
+            // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다.
+            // 정리(disconnect)는 워커 스레드에서만 한다: 소켓을 shutdown 하면 걸려 있는 수신이 실패로 끝나고,
+            // 워커가 그 통지를 받아 disconnect 한다. (AI 스레드에서 방 목록을 고치지 않게)
             delete s_over;
             display_error("WSASend : ", err_no);
-            disconnect(p_id);
+            shutdown(arr_player[p_id].m_socket, SD_BOTH);
         }
     }
 }
@@ -335,7 +340,6 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
     case PLST_INLOBBY:
     {
         auto cspacket = reinterpret_cast<cs_lobby_packet *>(p_buf);
-        sc_lobby_packet scpacket;
 
         int r_id = arr_player[p_id].r_id;
         // 로비 목록에서 이 플레이어를 id 로 찾는다 (예전에는 pl[p_id] 로 전역 번호를 인덱스로 써서
@@ -363,6 +367,9 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 
         // 게임 시작: 상태를 먼저 바꾸고 게임을 초기화한 뒤 알린다. (알리는 중에 송신이 실패해
         // 누가 끊겨도, 초기화된 게임에서 정상적으로 빠지게 하려고)
+        // 게임 시작 순서: LOBBY_TO_GAME 을 먼저 보내고 게임을 초기화한다. InitGame 이 SC_GAME_START 를
+        // 방의 송신 목록에 넣고 방을 켜면, AI 스레드가 그 뒤로 스냅샷을 보낸다. (같은 스레드가 차례로 보내므로
+        // 클라이언트는 항상 LOBBY_TO_GAME -> GAME_START -> SNAPSHOT 순서로 받는다)
         cout << "room " << r_id << ": all ready, game start" << endl;
         int id[MAX_NUM_PLAYER];
         for (int i = 0; i < MAX_NUM_PLAYER; ++i)
@@ -371,35 +378,22 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
             arr_player[id[i]].m_state = PLST_INGAME;
         }
         arr_lobby[r_id].inGame = true;
-        arr_game[r_id].InitGame(id); // 시작 시각(startTime)도 InitGame 이 방 락 안에서 기록
 
-        scpacket = get_packet(r_id);
-        scpacket.type = SC_LOBBY_TO_GAME_PACKET;
+        sc_lobby_packet to_game = get_packet(r_id);
+        to_game.type = SC_LOBBY_TO_GAME_PACKET;
         for (int i = 0; i < MAX_NUM_PLAYER; ++i)
-        {
-            do_send(id[i], &scpacket);
+            do_send(id[i], &to_game);
 
-            sc_ingame_packet set_id_packet;
-            set_id_packet.playerId = i;
-            set_id_packet.type = SC_SET_ID_PACKET;
-            set_id_packet.size = sizeof(sc_ingame_packet);
-            do_send(id[i], &set_id_packet);
-            cout << "send set_id_packet: " << id[i] << endl;
-        }
+        arr_game[r_id].InitGame(id); // 시작 시각(startTime)도 InitGame 이 방 락 안에서 기록
         break;
     }
     case PLST_INGAME:
-        sc_ingame_packet scpacket;
-
-        int r_id = arr_player[p_id].r_id;
-
+    {
+        // 입력만 반영한다. 상태는 응답으로 보내지 않고, AI 스레드가 30Hz 로 방 전체에 스냅샷을 보낸다.
+        const int r_id = arr_player[p_id].r_id;
         arr_game[r_id].ProcessPacket(p_id, p_buf);
-
-        scpacket = arr_game[r_id].GetPacket(scpacket);
-
-        do_send(p_id, &scpacket);
-
         break;
+    }
     }
 }
 
@@ -509,22 +503,25 @@ sc_lobby_packet LobbyMgr::get_packet(int r_id)
 
 void LobbyMgr::Update()
 {
+    // 서버 틱: 60Hz 고정 간격. 방마다 게임을 한 틱 진행하고(Tick), 그 방에서 나갈 패킷을 보낸다.
+    // 스냅샷은 Tick 이 2틱마다(30Hz) 만든다. 패킷은 방 락 밖에서 보낸다.
+    constexpr auto kTick = chrono::microseconds(1000000 / 60);
+    auto next = chrono::steady_clock::now();
     while (true)
     {
-        /*for (int i = 0; i < g_list.size(); ++i) {
-            if (chrono::system_clock::now() - arr_game[i].cur_update_time > 16ms)
-                arr_game[i].Update();
-        }*/
-        for (auto &p : arr_game)
+        for (auto &game : arr_game)
         {
-            if (!p.isRunning)
+            if (!game.isRunning)
                 continue;
-            if (chrono::system_clock::now() - p.currentUpdateTime > 16ms)
-                p.Update();
+            for (auto &packet : game.Tick())
+                do_send(packet.playerId, packet.bytes.data());
         }
-        // 쉬지 않고 돌면 CPU 코어 하나를 계속 100% 쓴다. Update 는 16ms 간격이고 이동은 시간 기반이라
-        // 잠깐 쉬어도 게임 속도는 같다.
-        this_thread::sleep_for(1ms);
+
+        next += kTick;
+        const auto now = chrono::steady_clock::now();
+        if (next < now - kTick * 5)
+            next = now; // 많이 밀렸으면 따라잡으려 하지 말고 지금부터 다시
+        this_thread::sleep_until(next);
     }
 }
 

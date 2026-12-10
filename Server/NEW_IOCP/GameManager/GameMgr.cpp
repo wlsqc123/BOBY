@@ -216,6 +216,10 @@ void GameMgr::InitGame(int id[4])
     stoneAttacks_.clear();
     isSlowed_ = false;
     isEnding = false;
+    outbox_.clear();
+    tickCount_ = 0;
+    snapshotTick_ = 0;
+    endSent_ = false;
 
     currentZoneLevel_ = 0;
     lastStoneAttackTime_ = now;
@@ -413,6 +417,7 @@ void GameMgr::InitGame(int id[4])
         zones_.push_back(zone);
     }
 
+    QueueGameStart(); // 첫 스냅샷보다 먼저 나가도록 같은 outbox 에 넣는다
     isRunning = true;
 }
 
@@ -475,6 +480,7 @@ void GameMgr::EndGame()
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);
     isRunning = false;
+    outbox_.clear();
     for (bool &active : playerActive_)
         active = false;
 }
@@ -549,6 +555,11 @@ float GameMgr::StaticHitDistance(const Vector3 &origin, const Vector3 &direction
 void GameMgr::Update()
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);
+    UpdateLocked();
+}
+
+void GameMgr::UpdateLocked()
+{
     const mapdata::PhysicsConfig &physics = world_->data.physics;
     const auto now = chrono::system_clock::now();
     // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
@@ -907,6 +918,38 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);
     const cs_ingame_packet *cs_packet = reinterpret_cast<cs_ingame_packet *>(p_buf);
+
+    // 이 입력으로 생긴 일회성 결과(맞은 곳, 얻은 아이템)는 함수를 나갈 때 방 전체에 보낼 패킷으로 쌓는다.
+    // 예전에는 입력에 대한 응답 스냅샷에만 실려서, 쏜 사람만 그 한 번 볼 수 있었다.
+    struct QueueEventsOnExit
+    {
+        GameMgr *game;
+        int p_id;
+        ~QueueEventsOnExit()
+        {
+            const int slot = game->SlotOf(p_id);
+            if (slot < 0)
+                return;
+            const Player &pl = arr_player[p_id];
+            bool shot = false;
+            for (const auto &bullet : pl.bullet)
+                shot = shot || bullet.isInUse;
+            if (shot)
+            {
+                sc_shot_packet packet = gamestate::Zeroed<sc_shot_packet>();
+                packet.size = sizeof(packet);
+                packet.type = SC_SHOT_PACKET;
+                packet.playerIndex = slot;
+                memcpy(packet.bullet, pl.bullet, sizeof(packet.bullet));
+                game->Queue(-1, packet);
+            }
+            if (pl.currentItem != ItemEmpty)
+            {
+                sc_item_packet packet{sizeof(sc_item_packet), SC_ITEM_PACKET, slot, pl.currentItem};
+                game->Queue(-1, packet);
+            }
+        }
+    } queue_events{this, p_id};
 
     for (int i = 0; i < 5; ++i)
     {
@@ -1525,91 +1568,197 @@ Vector3 GameMgr::GetPositionToHeightMap(const float x, const float z, const floa
 }
 
 
-sc_ingame_packet GameMgr::GetPacket(sc_ingame_packet packet) const
+// ---------------------------------------------------------------- 보낼 패킷
+
+int GameMgr::SlotOf(int globalId) const
 {
-    std::lock_guard<std::mutex> room_lock(roomLock_);
-    sc_ingame_packet sc_packet;
-    if (isEnding)
-    {
-        sc_packet.type = SC_GAME_TO_ENDING_PACKET;
-        chrono::duration<int> t = chrono::duration_cast<chrono::seconds>(endTime - startTime);
-        sc_packet.playTime = t.count();
-    }
-    else
-        sc_packet.type = SC_INGAME_PACKET;
-    sc_packet.size = sizeof(sc_ingame_packet);
-    sc_packet.playerId = 0;
-
-
     for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i] && playerIds[i] == globalId)
+            return i;
+    return -1;
+}
+
+net_npc GameMgr::NetNpc(int n_id) const
+{
+    const NPC &npc = npc_[n_id];
+    net_npc n = gamestate::Zeroed<net_npc>();
+    n.id = static_cast<unsigned char>(n_id);
+    n.isAttack = npc.attackPacketEnable ? 1 : 0;
+    n.state = static_cast<unsigned char>(npc.state);
+    n.healthPoints = npc.hp;
+    n.position = npc.CurPos;
+    n.lookDirection = npc.Lookvec;
+    return n;
+}
+
+InteractionPacket GameMgr::ObjectState(int i) const
+{
+    const INTERACTION &o = interactions_[i];
+    InteractionPacket p = gamestate::Zeroed<InteractionPacket>();
+    p.id = static_cast<unsigned short>(i);
+    p.position = o.Pos;
+    p.lookDirection = o.Lookvec;
+    p.state = o.state;
+    p.isInteracting = o.interactEnable;
+    for (int k = 0; k < 4; ++k)
     {
-        if (!playerActive_[i])
+        if (k < static_cast<int>(o.item.size()))
         {
-            // 게임에서 나간 플레이어: 나갈 때의 모습 (죽은 상태)
-            sc_packet.players[i] = departed_[i];
-            sc_packet.players[i].zoneNumber = currentZoneLevel_;
-            continue;
+            p.items[k].itemType = o.item[k].item;
+            p.items[k].isAlive = !o.item[k].getEnable;
         }
-        const int id = playerIds[i];
-
-        sc_packet.players[i].position = arr_player[id].CurPos;
-        sc_packet.players[i].lookDirection = arr_player[id].pl_look;
-        sc_packet.players[i].cameraLook = arr_player[id].cam_look;
-        sc_packet.players[i].state = arr_player[id].state;
-        sc_packet.players[i].id = i;
-        sc_packet.players[i].zoneNumber = currentZoneLevel_;
-        sc_packet.players[i].status.healthPoints = arr_player[id].status.hp;
-        sc_packet.players[i].status.maxHealthPoints = arr_player[id].status.maxhp;
-        sc_packet.players[i].status.attackSpeed = arr_player[id].status.attackSpeed;
-        sc_packet.players[i].isReloading = arr_player[id].reloadEnable;
-        sc_packet.players[i].ammoCount = arr_player[id].status.ammo;
-        memset(sc_packet.players[i].bullet, NULL, sizeof(Bullet) * 5);
-        memcpy(sc_packet.players[i].bullet, arr_player[id].bullet, sizeof(Bullet) * 5);
-        sc_packet.players[i].currentItem = arr_player[id].currentItem;
+        else
+        {
+            p.items[k].itemType = ItemEmpty;
+            p.items[k].isAlive = false;
+        }
     }
+    return p;
+}
 
-    for (int i = 0; i < MAX_NUM_OBJECT; ++i) // 오류 발생
+net_player GameMgr::NetPlayer(int slot) const
+{
+    net_player n = gamestate::Zeroed<net_player>();
+    if (!playerActive_[slot])
     {
-        sc_packet.npcs[i].id = i;
-        sc_packet.npcs[i].position = npc_[i].CurPos;
-        sc_packet.npcs[i].lookDirection = npc_[i].Lookvec;
-        sc_packet.npcs[i].healthPoints = npc_[i].hp;
-        sc_packet.npcs[i].isAttack = npc_[i].attackPacketEnable;
-        sc_packet.npcs[i].state = npc_[i].state;
+        // 게임에서 나간 플레이어: 나갈 때의 모습 (죽은 상태)
+        const player_packet &gone = departed_[slot];
+        n.position = gone.position;
+        n.lookDirection = gone.lookDirection;
+        n.cameraLook = gone.cameraLook;
+        n.maxHealthPoints = gone.status.maxHealthPoints;
+        n.attackSpeed = gone.status.attackSpeed;
+        n.state = Dead;
+        return n;
     }
+    const Player &pl = arr_player[playerIds[slot]];
+    n.position = pl.CurPos;
+    n.lookDirection = pl.pl_look;
+    n.cameraLook = pl.cam_look;
+    n.healthPoints = pl.status.hp;
+    n.maxHealthPoints = pl.status.maxhp;
+    n.attackSpeed = pl.status.attackSpeed;
+    n.state = pl.state;
+    n.ammoCount = pl.status.ammo;
+    n.isReloading = pl.reloadEnable ? 1 : 0;
+    return n;
+}
 
+void GameMgr::QueueGameStart()
+{
+    // 몬스터와 오브젝트의 처음 상태. 이후에는 바뀐 것만 보낸다.
+    sc_game_start_packet start = gamestate::Zeroed<sc_game_start_packet>();
+    start.size = sizeof(start);
+    start.type = SC_GAME_START_PACKET;
+    start.zoneNumber = currentZoneLevel_;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        lastNpcs_[i] = NetNpc(i);
+        NPCInfo &n = start.npcs[i];
+        n.id = static_cast<unsigned short>(i);
+        n.position = npc_[i].CurPos;
+        n.lookDirection = npc_[i].Lookvec;
+        n.healthPoints = npc_[i].hp;
+        n.isAttack = npc_[i].attackPacketEnable;
+        n.state = npc_[i].state;
+    }
     for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
     {
-        sc_packet.interactions[i].position = interactions_[i].Pos;
-        sc_packet.interactions[i].lookDirection = interactions_[i].Lookvec;
-        if (interactions_[i].item.size() != 0)
+        lastObjects_[i] = ObjectState(i);
+        start.interactions[i] = lastObjects_[i];
+    }
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+    {
+        start.playerIndex = slot; // 받는 사람마다 자기 번호
+        Queue(slot, start);
+    }
+}
+
+void GameMgr::QueueChangesAndSnapshot()
+{
+    if (endSent_)
+        return;
+    if (isEnding)
+    {
+        // 게임 끝: 한 번만 알리고 스냅샷을 멈춘다
+        sc_game_end_packet end{sizeof(sc_game_end_packet), SC_GAME_END_PACKET,
+                               static_cast<int>(chrono::duration_cast<chrono::seconds>(endTime - startTime).count())};
+        Queue(-1, end);
+        endSent_ = true;
+        return;
+    }
+
+    // 바뀐 오브젝트 (문 열림, 상자 열림, 아이템 획득): 하나씩 따로
+    for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
+    {
+        const InteractionPacket now = ObjectState(i);
+        if (gamestate::SameBytes(now, lastObjects_[i]))
+            continue;
+        lastObjects_[i] = now;
+        sc_object_packet packet = gamestate::Zeroed<sc_object_packet>();
+        packet.size = sizeof(packet);
+        packet.type = SC_OBJECT_PACKET;
+        packet.id = i;
+        packet.object = now;
+        Queue(-1, packet);
+    }
+
+    // 스냅샷: 플레이어 전부, 바뀐 몬스터만, 날아가는 투사체만
+    sc_snapshot_header header = gamestate::Zeroed<sc_snapshot_header>();
+    header.tick = ++snapshotTick_;
+    header.zoneNumber = currentZoneLevel_;
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+        header.players[slot] = NetPlayer(slot);
+
+    std::vector<net_npc> npcs;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        const net_npc now = NetNpc(i);
+        if (gamestate::SameBytes(now, lastNpcs_[i]))
+            continue;
+        lastNpcs_[i] = now;
+        npcs.push_back(now);
+    }
+    auto active = [](const vector<RangeAttack> &list, int limit) {
+        std::vector<net_projectile> out;
+        for (int i = 0; i < static_cast<int>(list.size()) && i < limit; ++i)
         {
-            sc_packet.interactions[i].items[0].itemType = interactions_[i].item.at(0).item;
-            sc_packet.interactions[i].items[0].isAlive = !interactions_[i].item.at(0).getEnable;
-            sc_packet.interactions[i].items[1].itemType = interactions_[i].item.at(1).item;
-            sc_packet.interactions[i].items[1].isAlive = !interactions_[i].item.at(1).getEnable;
-            sc_packet.interactions[i].items[2].itemType = interactions_[i].item.at(2).item;
-            sc_packet.interactions[i].items[2].isAlive = !interactions_[i].item.at(2).getEnable;
-            sc_packet.interactions[i].items[3].itemType = interactions_[i].item.at(3).item;
-            sc_packet.interactions[i].items[3].isAlive = !interactions_[i].item.at(3).getEnable;
+            if (!list[i].activeEnable)
+                continue;
+            net_projectile p = gamestate::Zeroed<net_projectile>();
+            p.index = static_cast<unsigned char>(i);
+            p.position = list[i].pos;
+            out.push_back(p);
         }
-        sc_packet.interactions[i].isInteracting = interactions_[i].interactEnable;
-        sc_packet.interactions[i].state = interactions_[i].state;
-    }
+        return out;
+    };
+    outbox_.push_back(QueuedPacket{
+        -1, gamestate::EncodeSnapshot(header, npcs, active(rangeAttacks_, NUM_RANGE_ATTACKS),
+                                      active(stoneAttacks_, NUM_STONES))});
+}
 
-    for (int i = 0; i < stoneAttacks_.size(); ++i)
+std::vector<GameMgr::Outgoing> GameMgr::Tick()
+{
+    std::vector<Outgoing> out;
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    if (!isRunning)
+        return out;
+    UpdateLocked();
+    if (++tickCount_ % 2 == 0) // 로직 60Hz, 스냅샷 30Hz
+        QueueChangesAndSnapshot();
+
+    // 받을 사람을 지금 정한다 (나간 플레이어의 슬롯은 새 접속자가 받았을 수 있으므로 건너뜀)
+    for (auto &q : outbox_)
     {
-        sc_packet.stones[i].isActive = stoneAttacks_[i].activeEnable;
-        sc_packet.stones[i].position = stoneAttacks_[i].pos;
+        for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+        {
+            if (!playerActive_[slot] || (q.slot >= 0 && q.slot != slot))
+                continue;
+            out.push_back(Outgoing{playerIds[slot], q.bytes});
+        }
     }
-
-    for (int i = 0; i < 20; ++i)
-    {
-        sc_packet.attacks[i].isActive = rangeAttacks_[i].activeEnable;
-        sc_packet.attacks[i].position = rangeAttacks_[i].pos;
-    }
-
-    return sc_packet;
+    outbox_.clear();
+    return out;
 }
 
 XMFLOAT3 GameMgr::GetPlayerPosition(const int id)
