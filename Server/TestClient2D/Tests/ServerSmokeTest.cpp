@@ -101,6 +101,21 @@ void Walk(GameSession &me, const Vector3 &look, double seconds, std::chrono::mil
     }
 }
 
+// 살아 있을 때까지 (죽었으면 서버가 2초 뒤 시작 위치에서 되살린다) 빈 입력을 보내며 기다린다
+bool WaitAlive(GameSession &me)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 8s;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        Send(me, KeyInput{}, Vector3{1, 0, 0}, 1);
+        const auto &p = me.Snapshot().players[me.MyIndex()];
+        if (p.state != Dead && p.status.healthPoints > 0)
+            return true;
+        std::this_thread::sleep_for(50ms);
+    }
+    return false;
+}
+
 // 아무 키도 누르지 않은 입력을 시간 간격을 두고 보내서 중력이 자리 잡게 한다
 bool Settle(GameSession &me)
 {
@@ -407,11 +422,8 @@ int main(int argc, char **argv)
 
     // 9. 입력 검증
     {
-        // 죽어 있으면 부활(2초)까지 기다린다
-        PollUntil([&] {
-            Send(me, KeyInput{}, Vector3{1, 0, 0}, 1);
-            return Me(me).state != Dead && Me(me).status.healthPoints > 0;
-        }, 6000ms);
+        // 앞의 부하 구간에서 몬스터에게 죽었을 수 있으니 부활(2초)까지 기다린다
+        WaitAlive(me);
 
         // 잘못된 아이템 요청: 문 슬롯, 범위 밖, 음수 아이템, 닫힌 상자. 예전 서버는 첫 요청에서 종료됐다.
         const int cases[][2] = {{6, 0}, {999, 0}, {-1, 0}, {0, -5}, {0, 0}};
@@ -442,16 +454,27 @@ int main(int argc, char **argv)
         Report(answered_normal && me.SnapshotsIn() == before_short + 1,
                "a packet with the wrong size is dropped and the next input still works");
 
-        // 길이 10 방향 벡터로 1초 걸어도 정상 속도 (예전에는 10배)
-        Settle(me);
-        const auto p0 = Me(me).position;
-        Walk(me, Vector3{-10, 0, 0}, 1.0, 16ms);
-        const auto p1 = Me(me).position;
-        const float walked = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) + (p1.z - p0.z) * (p1.z - p0.z));
+        // 길이 10 방향 벡터로 1초 걸어도 정상 속도 (예전에는 10배).
+        // 걷는 도중 몬스터에게 죽으면 거리를 잴 수 없으니 살아서 끝난 시도만 쓴다 (최대 3번)
+        float walked = 0.f;
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            WaitAlive(me);
+            Settle(me);
+            const auto p0 = Me(me).position;
+            Walk(me, Vector3{-10, 0, 0}, 1.0, 16ms);
+            const auto &after = Me(me);
+            const auto p1 = after.position;
+            walked = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) + (p1.z - p0.z) * (p1.z - p0.z));
+            if (after.state != Dead && after.status.healthPoints > 0 && walked > 0.f)
+                break;
+            std::printf("[smoke] walk attempt %d interrupted (died or blocked), retrying\n", attempt + 1);
+        }
         Report(walked > 200.f && walked < 400.f,
                "a length-10 look vector moves at normal speed: " + std::to_string(walked) + " in 1s");
 
         // 사격 연타: 재장전 후 1초 동안 60Hz 로 매번 사격 -> 소총(0.15초 간격)이면 10발 이하
+        WaitAlive(me);
         KeyInput reload;
         reload.Key_R = true;
         Send(me, reload, Vector3{1, 0, 0}, 1);
@@ -473,6 +496,7 @@ int main(int argc, char **argv)
                    std::to_string(ammo_before) + ")");
 
         // 치트 키 B: 서버를 --cheats 없이 띄웠으므로 순간이동하지 않음
+        WaitAlive(me);
         Settle(me);
         const auto c0 = Me(me).position;
         const int zone0 = Me(me).zoneNumber;
