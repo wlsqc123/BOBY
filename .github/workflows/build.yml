@@ -92,29 +92,15 @@ jobs:
         if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: |
-          $serverDir = Resolve-Path 'package/BOBY-windows-x64/server'
-          # 러너에서 9000 번 포트를 다른 프로그램이 쓰는 경우가 있어서 잘 안 쓰는 포트로 띄운다
-          $port = 47900
-          $srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -ArgumentList "$port" -WorkingDirectory $serverDir -PassThru `
-                 -RedirectStandardOutput server-out.log -RedirectStandardError server-err.log
-          Start-Sleep -Seconds 3
-          $smoke = Get-ChildItem build-testclient -Recurse -Filter ServerSmokeTest.exe | Select-Object -First 1
-          & $smoke.FullName --map Common/Map/boby_map.json --port $port 2>&1 | Tee-Object smoke.log
-          $code = $LASTEXITCODE
-          $alive = -not $srv.HasExited
-          if ($alive) { Stop-Process -Id $srv.Id -Force }
-          Start-Sleep -Seconds 1
-          $lines = Get-Content smoke.log | Where-Object { $_ -match '^SMOKE: ' } | ForEach-Object { $_.Substring(7) }
-          $passes = ($lines | Where-Object { $_ -like 'PASS*' -or $_ -like 'ALL*' }) -join '%0A'
-          if ($passes) { Write-Output "::notice title=Smoke test passed::$passes" }
-          foreach ($f in ($lines | Where-Object { $_ -like 'FAIL*' })) { Write-Output "::error title=Smoke test::$f" }
-          $serverTail = (Get-Content server-out.log -Tail 15 -ErrorAction SilentlyContinue) -join '%0A'
-          if (-not $alive) { Write-Output "::error title=Server exited during the smoke test::$serverTail" }
-          Write-Output "::notice title=Server log (tail)::$serverTail"
-          Write-Output "::notice title=Smoke test::exit $code, server alive at the end: $alive"
-          if (-not $alive) { exit 1 }
-          exit $code
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerSmokeTest.exe -Port 47900 -Title 'Smoke test'
+
+      # 새로 띄운 서버로 접속 / 로비 / 방 수명 주기를 확인한다 (로비 이탈, 두 방 동시 진행, 게임 중 이탈, 방 재사용)
+      - name: Server lifecycle test (fresh TCPServer.exe)
+        id: lifecycle
+        if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test'
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -127,7 +113,7 @@ jobs:
       # Actions artifact 와 별도로, 같은 zip 을 Draft(비공개) 릴리스 "CI build (latest)" 에 첨부한다.
       # Draft 는 저장소 관리자만 볼 수 있고, 매 push 마다 이전 Draft 를 지우고 새로 만든다.
       - name: Attach to draft release
-        if: github.event_name == 'push' && steps.server.outcome == 'success' && steps.testclient.outcome == 'success' && steps.smoke.outcome == 'success'
+        if: github.event_name == 'push' && steps.server.outcome == 'success' && steps.testclient.outcome == 'success' && steps.smoke.outcome == 'success' && steps.lifecycle.outcome == 'success'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -149,6 +135,7 @@ jobs:
             'Veles'        = '${{ steps.veles.outcome }}'
             'TestClient2D' = '${{ steps.testclient.outcome }}'
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
+            'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
           }
           $failed = @($results.GetEnumerator() | Where-Object { $_.Value -ne 'success' })
           $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '

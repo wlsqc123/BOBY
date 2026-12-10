@@ -20,6 +20,11 @@ if(WIN32)
     add_executable(ServerSmokeTest Tests/ServerSmokeTest.cpp)
     target_include_directories(ServerSmokeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerSmokeTest PRIVATE ws2_32)
+
+    # 접속 / 로비 / 방 수명 주기 테스트 (CI 에서 새로 띄운 TCPServer.exe 와 함께 실행)
+    add_executable(ServerLifecycleTest Tests/ServerLifecycleTest.cpp)
+    target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
 else()
     # Linux / macOS: 서버 없이 돌아가는 테스트만 빌드
     find_package(Threads REQUIRED)
