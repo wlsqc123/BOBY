@@ -46,13 +46,15 @@ int main(int argc, char *argv[])
     serverAddr.sin_addr.S_un.S_addr = htonl(INADDR_ANY);
     // 포트를 이미 다른 프로그램이 쓰고 있으면 bind 가 실패한다. 예전에는 검사하지 않아서
     // 접속을 하나도 받지 못하는 서버가 "Accept Error" 만 찍고 계속 떠 있었다.
-    if (bind(listenSocket, (struct sockaddr *)&serverAddr, sizeof(SOCKADDR_IN)) == SOCKET_ERROR)
+    // ::bind / ::listen 으로 Winsock 함수임을 명시한다. using namespace std 상태에서 <functional> 이
+    // 보이면 그냥 bind(...) 는 std::bind 로 해석되어 소켓을 바인딩하지 않고 함수 객체만 만든다.
+    if (::bind(listenSocket, (struct sockaddr *)&serverAddr, sizeof(SOCKADDR_IN)) == SOCKET_ERROR)
     {
         cout << "bind to port " << port << " failed, WSA error " << WSAGetLastError()
              << " (10048 = port already in use)" << endl;
         return 1;
     }
-    if (listen(listenSocket, SOMAXCONN) == SOCKET_ERROR)
+    if (::listen(listenSocket, SOMAXCONN) == SOCKET_ERROR)
     {
         cout << "listen failed, WSA error " << WSAGetLastError() << endl;
         return 1;
