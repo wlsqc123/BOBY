@@ -1,5 +1,6 @@
 #include "GameMgr.h"
 #include "iostream"
+#include <cmath>
 #include <random>
 
 namespace
@@ -86,6 +87,41 @@ float SecondsBetween(chrono::system_clock::time_point from, chrono::system_clock
 {
     return chrono::duration<float>(to - from).count();
 }
+
+// ---- 클라이언트 입력 검증
+
+bool IsFinite(const Vector3 &v)
+{
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+// 수평 방향(길이 1)으로 만든다. NaN / 무한대 / 길이 0 이면 false
+// (예전에는 받은 값을 그대로 이동에 곱해서, 길이 10 짜리 벡터를 보내면 10배 빨라졌다)
+bool ToFlatUnit(const Vector3 &v, Vector3 *out)
+{
+    if (!IsFinite(v))
+        return false;
+    const float len = sqrtf(v.x * v.x + v.z * v.z);
+    if (len < 1e-4f)
+        return false;
+    *out = Vector3(v.x / len, 0.f, v.z / len);
+    return true;
+}
+
+// 3D 방향(길이 1)으로 만든다. NaN / 무한대 / 길이 0 이면 false
+bool ToUnit(const Vector3 &v, Vector3 *out)
+{
+    if (!IsFinite(v))
+        return false;
+    const float len = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len < 1e-4f)
+        return false;
+    *out = Vector3(v.x / len, v.y / len, v.z / len);
+    return true;
+}
+
+constexpr float kLootRange = 300.f;     // 상자에서 아이템을 꺼낼 수 있는 수평 거리
+constexpr float kMaxShotBudget = 2.f;   // 사격 여유분 (네트워크 지연으로 입력이 몰려 와도 정상 사격은 통과)
 } // namespace
 
 const mapdata::World &GameMgr::SharedWorld()
@@ -166,6 +202,7 @@ void GameMgr::InitGame(int id[4])
             pl.fallSpeed = 0.f;
             pl.lavaDamage = 0.f;
             pl.lastMoveTime = now;
+            pl.shotBudget = 1.f;
             pl.status.hp = pl.status.maxhp = 100;
 
             switch (pl.wp_type)
@@ -766,12 +803,24 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
     const float dt = (std::min)((std::max)(SecondsBetween(pl.lastMoveTime, now), 0.f), 0.1f);
     pl.lastMoveTime = now;
 
+    // 방향 검증: 이동 방향은 수평 길이 1, 조준 방향은 길이 1. 쓸 수 없는 값(NaN 등)이면
+    // 이동하지 않고 조준은 이전 값을 유지한다. 조준은 이번 패킷의 사격 / 상호작용에 바로 쓴다.
+    Vector3 look;
+    const bool look_ok = ToFlatUnit(cs_packet->lookDirection, &look);
+    if (look_ok)
+        pl.pl_look = look;
+    Vector3 aim;
+    if (ToUnit(cs_packet->cameraLook, &aim))
+        pl.cam_look = aim;
+
+    // 사격 여유분: 무기의 공격 간격(attackSpeed 초)마다 1 발씩 쌓이고 최대 kMaxShotBudget
+    pl.shotBudget = (std::min)(pl.shotBudget + dt / (std::max)(pl.status.attackSpeed, 0.05f), kMaxShotBudget);
+
     if (pl.state != Dead)
     {
         // 이동량 = 초당 속도 x 지난 입력 이후 시간. 클라이언트가 입력을 30Hz 로 보내든 60Hz 로 보내든
         // 같은 시간 동안 같은 거리를 간다. 바라보는 방향 기준으로 앞뒤 / 좌우
-        const Vector3 &look = cs_packet->lookDirection;
-        const float speed = pl.status.speed * dt;
+        const float speed = look_ok ? pl.status.speed * dt : 0.f;
         float dx = 0.f, dz = 0.f;
         if (cs_packet->input.Key_W)
         {
@@ -852,23 +901,44 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
         }
     }
 
-    //아이템 처리
-    if (cs_packet->item.doSend)
+    //아이템 처리: 클라이언트가 고른 상자 / 아이템 번호를 검증한다.
+    // (예전에는 검사 없이 interactions_[chestId].item.at(itemId) 를 불러서, 문처럼 아이템이 없는 슬롯을
+    //  보내면 예외가 워커 스레드를 빠져나가 서버가 종료됐다)
+    if (cs_packet->item.doSend && pl.state != Dead)
     {
         const int chest_id = cs_packet->item.chestId;
         const int item_id = cs_packet->item.itemId;
-        if (!interactions_[chest_id].item.at(item_id).getEnable)
+        bool valid = chest_id >= 0 && chest_id < static_cast<int>(interactions_.size());
+        if (valid)
         {
-            arr_player[p_id].pl_items.find(interactions_[chest_id].item.at(item_id).item)->second += 1;
-            interactions_[chest_id].item.at(item_id).getEnable = true;
-            SetItem(p_id, interactions_[chest_id].item.at(item_id).item);
+            const INTERACTION &chest = interactions_[chest_id];
+            const float dx = chest.Pos.x - pl.CurPos.x, dz = chest.Pos.z - pl.CurPos.z;
+            valid = chest.objectName == CHEST && chest.interactEnable // 열린 상자만
+                    && item_id >= 0 && item_id < static_cast<int>(chest.item.size()) &&
+                    dx * dx + dz * dz <= kLootRange * kLootRange; // 가까이 있을 때만
+        }
+        if (!valid)
+            cout << "player " << p_id << ": rejected item pickup (chest " << chest_id << ", item " << item_id << ")"
+                 << endl;
+        else
+        {
+            item_status &item = interactions_[chest_id].item[item_id];
+            auto owned = pl.pl_items.find(item.item);
+            if (!item.getEnable && owned != pl.pl_items.end())
+            {
+                owned->second += 1;
+                item.getEnable = true;
+                SetItem(p_id, item.item);
+            }
         }
     }
 
+    // 사격: 탄약, 재장전에 더해 무기 공격 간격을 서버에서 확인한다 (연사 속도 조작 방지)
     if (cs_packet->type == CS_SHOOT_PACKET && arr_player[p_id].state != Dead)
     {
-        if (arr_player[p_id].status.ammo > 0 && !arr_player[p_id].reloadEnable)
+        if (arr_player[p_id].status.ammo > 0 && !arr_player[p_id].reloadEnable && pl.shotBudget >= 1.f)
         {
+            pl.shotBudget -= 1.f;
             arr_player[p_id].state = Attacking;
             arr_player[p_id].status.ammo--;
             if (arr_player[p_id].wp_type == WeaponShotgun)
@@ -908,9 +978,6 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
     }
     else
         pl.lavaDamage = 0.f;
-
-    arr_player[p_id].pl_look = cs_packet->lookDirection;
-    arr_player[p_id].cam_look = cs_packet->cameraLook;
 
     pl.OOBB = BoundingOrientedBox(pl.CurPos, XMFLOAT3(OBB_SCALE_PLAYER_X, OBB_SCALE_PLAYER_Y, OBB_SCALE_PLAYER_Z),
                                   XMFLOAT4(0, 0, 0, 1));

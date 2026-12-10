@@ -148,6 +148,7 @@ struct Player
     std::chrono::system_clock::time_point lastMoveTime{}; // 지난 입력 패킷 시각 (중력, 용암 피해의 시간 간격)
     float fallSpeed = 0.f;                                 // 초당 낙하 속도
     float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
+    float shotBudget = 1.f;                                // 쏠 수 있는 탄 수 (공격 간격마다 1 씩 쌓임, 최대 2)
 
     BoundingOrientedBox OOBB;
 };
