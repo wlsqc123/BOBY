@@ -302,8 +302,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
                 ++count;
             }
 
-            arr_game[r_id].InitGame(id);
-            arr_game[r_id].startTime = chrono::system_clock::now();
+            arr_game[r_id].InitGame(id); // 시작 시각(startTime)도 InitGame 이 방 락 안에서 기록
         }
         else
             do_send(p_id, &scpacket);

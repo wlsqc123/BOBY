@@ -1,11 +1,20 @@
 #pragma once
 #include "../stdafx.h"
 
+#include <atomic>
+#include <functional>
+#include <mutex>
+
 class GameMgr
 {
 private:
     // 맵 (Common/Map/boby_map.json). 서버를 시작할 때 한 번 로드해서 모든 방이 같이 쓴다 (읽기 전용).
     const mapdata::World *world_;
+
+    // 이 방의 게임 상태(몬스터, 오브젝트, 구역, 투사체, 방 안 플레이어의 게임 필드)를 지키는 락.
+    // IOCP 워커 스레드(InitGame, ProcessPacket, GetPacket)와 AI 스레드(Update)가 같은 방을
+    // 동시에 고치지 않게 한다. 이 네 진입점에서만 잡고, 안에서 부르는 함수들은 다시 잡지 않는다.
+    mutable std::mutex roomLock_;
 
     vector<NPC> npc_;
 
@@ -26,6 +35,9 @@ private:
 
     float updateSeconds_ = 0.f; // 지금 Update 가 처리하는 시간 (지난 Update 이후, 최대 0.1초)
 
+    // 이 방의 플레이어 4명 (arr_player 전체가 아니라 방 안만 돌기 위해)
+    std::array<std::reference_wrapper<Player>, MAX_NUM_PLAYER> RoomPlayers() const;
+
     // 이동을 막는 박스: 벽, 난간, 그리고 지금 닫혀 있는 문 / 상자 / 레버
     std::vector<const mapdata::Aabb *> CollectBlockers() const;
     bool AllLeversPulled() const;
@@ -36,7 +48,7 @@ public:
     GameMgr();
     ~GameMgr();
 
-    bool isRunning = false;
+    std::atomic<bool> isRunning{false}; // AI 스레드가 Update 를 부를지 (워커가 InitGame 끝에서 켬)
     bool isEnding = false;
     int roomId;
     int playerIds[MAX_NUM_PLAYER];

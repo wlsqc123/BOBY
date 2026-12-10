@@ -125,6 +125,7 @@ GameMgr::~GameMgr()
 
 void GameMgr::InitGame(int id[4])
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
     const mapdata::MapData &map = world_->data;
     const auto now = chrono::system_clock::now();
 
@@ -140,6 +141,7 @@ void GameMgr::InitGame(int id[4])
 
     currentZoneLevel_ = 0;
     lastStoneAttackTime_ = now;
+    startTime = now;
     roomId = arr_player[id[0]].r_id;
 
     //PLAYER
@@ -361,6 +363,13 @@ void GameMgr::InitGame(int id[4])
     isRunning = true;
 }
 
+std::array<std::reference_wrapper<Player>, MAX_NUM_PLAYER> GameMgr::RoomPlayers() const
+{
+    static_assert(MAX_NUM_PLAYER == 4, "RoomPlayers lists the room's players one by one");
+    return {{std::ref(arr_player[playerIds[0]]), std::ref(arr_player[playerIds[1]]),
+             std::ref(arr_player[playerIds[2]]), std::ref(arr_player[playerIds[3]])}};
+}
+
 std::vector<const mapdata::Aabb *> GameMgr::CollectBlockers() const
 {
     std::vector<const mapdata::Aabb *> blockers;
@@ -401,6 +410,7 @@ float GameMgr::StaticHitDistance(const Vector3 &origin, const Vector3 &direction
 
 void GameMgr::Update()
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
     const mapdata::PhysicsConfig &physics = world_->data.physics;
     const auto now = chrono::system_clock::now();
     // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
@@ -412,7 +422,7 @@ void GameMgr::Update()
         switch (npc_[n_id].state)
         {
         case NoneState:
-            for (auto &p : arr_player)
+            for (Player &p : RoomPlayers())
             {
                 if (find(zones_.at(currentZoneLevel_).monsterID.begin(), zones_.at(currentZoneLevel_).monsterID.end(),
                          n_id) == zones_.at(currentZoneLevel_).monsterID.end())
@@ -483,7 +493,7 @@ void GameMgr::Update()
             ra.activeEnable = false;
             continue;
         }
-        for (auto &p : arr_player)
+        for (Player &p : RoomPlayers())
         {
             if (ra.OOBB.Intersects(p.OOBB))
             {
@@ -538,7 +548,7 @@ void GameMgr::Update()
             st.activeEnable = false;
             continue;
         }
-        for (auto &p : arr_player)
+        for (Player &p : RoomPlayers())
         {
             if (st.OOBB.Intersects(p.OOBB))
             {
@@ -644,7 +654,7 @@ void GameMgr::AttackPlayer(int n_id)
         }
         else
         {
-            for (auto &p : arr_player)
+            for (Player &p : RoomPlayers())
             {
                 if (npc_[n_id].CurPos.x - 400 < p.CurPos.x && npc_[n_id].CurPos.x + 400 > p.CurPos.x
                     && npc_[n_id].CurPos.z - 400 < p.CurPos.z && npc_[n_id].CurPos.z + 400 > p.CurPos.z)
@@ -737,6 +747,7 @@ void GameMgr::ProcessKeyInput(cs_ingame_packet cspacket)
 
 void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
     const cs_ingame_packet *cs_packet = reinterpret_cast<cs_ingame_packet *>(p_buf);
 
     for (int i = 0; i < 5; ++i)
@@ -1314,6 +1325,7 @@ Vector3 GameMgr::GetPositionToHeightMap(const float x, const float z, const floa
 
 sc_ingame_packet GameMgr::GetPacket(sc_ingame_packet packet) const
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
     sc_ingame_packet sc_packet;
     if (isEnding)
     {
