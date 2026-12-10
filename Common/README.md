@@ -13,6 +13,7 @@
 | `Map/MapData.h` | 맵 데이터 구조와 JSON 로더 (잘못된 값은 `map.monsters[3].zone: no such zone` 처럼 위치를 알려 줌) |
 | `Map/HeightField.h` | 높이 조회 (서버의 기존 보간과 같음), 지형 레이캐스트 |
 | `Map/Physics.h` | 벽을 따라 미끄러지는 이동, 시간 기반 중력, 광선-박스 판정 |
+| `Map/NavGrid.h` | 몬스터 길찾기: 몸 크기만큼 부풀린 25 단위 격자 위 A*, 닫힌 문은 탐색마다 반영, 직선 구간 줄이기 |
 | `Map/Json.h` | 최소 JSON 파서 (외부 의존성 없음) |
 | `Tests/` | 링 버퍼, 맵 라이브러리 테스트 |
 

@@ -47,6 +47,10 @@ private:
 
     // 이동을 막는 박스: 벽, 난간, 그리고 지금 닫혀 있는 문 / 상자 / 레버
     std::vector<const mapdata::Aabb *> CollectBlockers() const;
+    // 그중 오브젝트(닫힌 문, 상자, 레버)만. 길찾기 격자에는 벽과 난간만 들어 있으므로 이것을 따로 넘긴다.
+    std::vector<const mapdata::Aabb *> CollectObjectBlockers() const;
+    // from 에서 to 가 보이는지: 지형, 벽, 닫힌 문에 가리지 않는지 (몬스터가 공격을 시작하는 조건)
+    bool HasLineOfSight(const Vector3 &from, const Vector3 &to) const;
     bool AllLeversPulled() const;
     // 광선이 지형이나 벽(난간 제외)에 처음 닿는 거리. 닿지 않으면 FLT_MAX.
     float StaticHitDistance(const Vector3 &origin, const Vector3 &direction) const;
@@ -66,6 +70,8 @@ public:
 
     // 공용 맵을 로드한다 (처음 한 번). 실패하면 이유를 출력하고 서버를 종료한다.
     static const mapdata::World &SharedWorld();
+    // 몬스터 종류(몸 크기)별 길찾기 격자 (처음 한 번 만들고 모든 방이 같이 쓴다)
+    static const mapdata::NavGrid &SharedNav(Monster mob);
 
     Vector3 GetPositionToHeightMap(float x, float z, float addy) const;
 

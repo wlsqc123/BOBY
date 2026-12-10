@@ -18,6 +18,7 @@
 #include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
 #include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
 #include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
+#include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)
 
 #include <tchar.h>
 
@@ -185,6 +186,11 @@ struct NPC
     std::chrono::system_clock::time_point time_death;
 
     float fallSpeed = 0.f; // 초당 낙하 속도
+
+    // 길찾기 (GameMgr::TracePlayer). 벽에 막혀 직선으로 못 갈 때 A* 경로를 따라간다.
+    std::vector<mapdata::Vec3> path; // 다음에 갈 지점들
+    size_t pathIndex = 0;
+    std::chrono::system_clock::time_point nextRepath{}; // 이 시각 이후에 경로를 다시 찾는다
 
     BoundingOrientedBox OOBB;
 };

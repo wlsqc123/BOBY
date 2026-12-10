@@ -147,6 +147,25 @@ const mapdata::World &GameMgr::SharedWorld()
     return *world;
 }
 
+const mapdata::NavGrid &GameMgr::SharedNav(Monster mob)
+{
+    // 몸 크기가 다르면 지나갈 수 있는 곳도 다르므로 종류마다 격자를 하나씩 만든다
+    static const mapdata::NavGrid *grids = []() {
+        const mapdata::World &world = SharedWorld();
+        auto *g = new mapdata::NavGrid[3];
+        const Monster kinds[3] = {MAGMA, GOLEM, OGRE};
+        for (int i = 0; i < 3; ++i)
+        {
+            const XMFLOAT3 h = NpcHalfExtents(kinds[i]);
+            g[i].Build(world, mapdata::Vec3{h.x, h.y, h.z}, world.data.physics.npcHeightOffset);
+        }
+        cout << "[map] navigation grids " << g[0].Width() << "x" << g[0].Depth() << " (cell "
+             << g[0].CellSize() << ")" << endl;
+        return g;
+    }();
+    return grids[mob == MAGMA ? 0 : mob == GOLEM ? 1 : 2];
+}
+
 GameMgr::GameMgr():
     world_(&SharedWorld()),
     currentZoneLevel_(0),
@@ -483,6 +502,14 @@ std::vector<const mapdata::Aabb *> GameMgr::CollectBlockers() const
     std::vector<const mapdata::Aabb *> blockers;
     blockers.reserve(world_->wallBoxes.size() + world_->fenceBoxes.size() + objectBoxes_.size());
     world_->AppendStaticBlockers(blockers);
+    const std::vector<const mapdata::Aabb *> objects = CollectObjectBlockers();
+    blockers.insert(blockers.end(), objects.begin(), objects.end());
+    return blockers;
+}
+
+std::vector<const mapdata::Aabb *> GameMgr::CollectObjectBlockers() const
+{
+    std::vector<const mapdata::Aabb *> blockers;
     for (size_t i = 0; i < interactions_.size(); ++i)
     {
         const INTERACTION &o = interactions_[i];
@@ -500,6 +527,27 @@ bool GameMgr::AllLeversPulled() const
     for (const auto &o : interactions_)
         if (o.objectName == LEVER && !o.interactEnable)
             return false;
+    return true;
+}
+
+bool GameMgr::HasLineOfSight(const Vector3 &from, const Vector3 &to) const
+{
+    const Vector3 delta = to - from;
+    const float distance = delta.length();
+    if (distance < 1.f)
+        return true;
+    const Vector3 dir = delta / distance;
+    if (StaticHitDistance(from, dir) < distance)
+        return false;
+    const mapdata::Vec3 o = ToVec3(from), d = ToVec3(dir);
+    for (size_t i = 0; i < interactions_.size(); ++i)
+    {
+        if (interactions_[i].objectName != DOOR || interactions_[i].interactEnable)
+            continue; // 닫힌 문만 시야를 가린다
+        float t;
+        if (mapdata::physics::RayAabb(o, d, objectBoxes_[i], &t) && t < distance)
+            return false;
+    }
     return true;
 }
 
@@ -686,40 +734,76 @@ void GameMgr::Update()
 
 void GameMgr::TracePlayer(int n_id)
 {
-    int p_id = npc_[n_id].destPl;
+    NPC &npc = npc_[n_id];
+    int p_id = npc.destPl;
     if (!IsActivePlayer(p_id) || arr_player[p_id].status.hp <= 0)
     {
-        npc_[n_id].state = NoneState;
+        npc.state = NoneState;
+        npc.path.clear();
         return;
     }
     Vector3 player_pos = arr_player[p_id].CurPos;
     player_pos.y -= 20;
-    float dis = Vector3::Distance(npc_[n_id].CurPos, player_pos);
-    float speed = npc_[n_id].speed * updateSeconds_; // 이번 Update 동안 움직일 거리
+    float dis = Vector3::Distance(npc.CurPos, player_pos);
+    float speed = npc.speed * updateSeconds_; // 이번 Update 동안 움직일 거리
     if (isSlowed_)
         speed *= 0.5;
 
-    if (npc_[n_id].attackRange < dis)
+    // 사거리 안이고 벽이나 닫힌 문에 가리지 않을 때만 공격한다 (벽 너머로 쏘지 않게)
+    if (dis <= npc.attackRange && HasLineOfSight(npc.CurPos, arr_player[p_id].CurPos))
     {
-        // 수평으로만 다가가고 (높이는 중력과 지형이 정함), 벽 / 난간 / 닫힌 문에 막히면 따라 미끄러진다
-        const float dx = player_pos.x - npc_[n_id].CurPos.x, dz = player_pos.z - npc_[n_id].CurPos.z;
-        const float horizontal = sqrtf(dx * dx + dz * dz);
-        if (horizontal > 0.001f)
-        {
-            const float step = (std::min)(speed, horizontal);
-            const XMFLOAT3 half = NpcHalfExtents(npc_[n_id].mob);
-            const mapdata::Vec3 moved = mapdata::physics::MoveAndSlide(
-                ToVec3(npc_[n_id].CurPos), mapdata::Vec3{half.x, half.y, half.z}, dx / horizontal * step,
-                dz / horizontal * step, CollectBlockers());
-            npc_[n_id].CurPos.x = moved.x;
-            npc_[n_id].CurPos.z = moved.z;
-        }
+        npc.state = Attacking;
+        npc.isAttack = true;
+        npc.time_last_attack = chrono::system_clock::now();
+        npc.path.clear();
+        return;
+    }
+
+    // 어디로 갈지: 직선으로 갈 수 있으면 플레이어에게 바로, 아니면 A* 경로의 다음 지점으로
+    const mapdata::NavGrid &nav = SharedNav(npc.mob);
+    const std::vector<const mapdata::Aabb *> objects = CollectObjectBlockers();
+    const mapdata::Vec3 from = ToVec3(npc.CurPos), target = ToVec3(player_pos);
+    mapdata::Vec3 waypoint = target;
+    if (nav.LineClear(from, target, objects))
+    {
+        npc.path.clear();
     }
     else
     {
-        npc_[n_id].state = Attacking;
-        npc_[n_id].isAttack = true;
-        npc_[n_id].time_last_attack = chrono::system_clock::now();
+        const auto now = chrono::system_clock::now();
+        if (now >= npc.nextRepath) // 경로는 0.5초마다 다시 찾는다 (플레이어가 움직이므로)
+        {
+            if (!nav.FindPath(from, target, objects, npc.path))
+                npc.path.clear(); // 갈 길이 없음 (닫힌 문 너머 등): 제자리에서 기다린다
+            npc.pathIndex = 0;
+            npc.nextRepath = now + chrono::milliseconds(500);
+        }
+        // 도착한 지점은 건너뛴다
+        while (npc.pathIndex < npc.path.size())
+        {
+            const mapdata::Vec3 &p = npc.path[npc.pathIndex];
+            const float dx = p.x - from.x, dz = p.z - from.z;
+            if (dx * dx + dz * dz > 5.f * 5.f)
+                break;
+            ++npc.pathIndex;
+        }
+        if (npc.pathIndex >= npc.path.size())
+            return;
+        waypoint = npc.path[npc.pathIndex];
+    }
+
+    // 수평으로만 다가가고 (높이는 중력과 지형이 정함), 벽 / 난간 / 닫힌 문에 막히면 따라 미끄러진다
+    const float dx = waypoint.x - npc.CurPos.x, dz = waypoint.z - npc.CurPos.z;
+    const float horizontal = sqrtf(dx * dx + dz * dz);
+    if (horizontal > 0.001f)
+    {
+        const float step = (std::min)(speed, horizontal);
+        const XMFLOAT3 half = NpcHalfExtents(npc.mob);
+        const mapdata::Vec3 moved =
+            mapdata::physics::MoveAndSlide(from, mapdata::Vec3{half.x, half.y, half.z}, dx / horizontal * step,
+                                           dz / horizontal * step, CollectBlockers());
+        npc.CurPos.x = moved.x;
+        npc.CurPos.z = moved.z;
     }
 }
 

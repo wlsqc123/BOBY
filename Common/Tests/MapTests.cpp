@@ -5,7 +5,9 @@
 //  - 합친 충돌 박스가 타일과 같은 부피인지
 //  - 미끄러지는 이동, 통로, 중력, 용암, 높이맵, 광선 판정
 //  - 잘못된 맵 파일의 오류 메시지
+//  - 몬스터 길찾기 (격자 A*): 벽 돌아가기, 문, 몸 크기, 서버와 같은 방식으로 따라가기
 
+#include "Map/NavGrid.h"
 #include "Map/World.h"
 
 #include <cassert>
@@ -423,6 +425,127 @@ void TestParseErrors(const std::string &good_text)
     CHECK(!json::Parser::Parse("{\n  \"a\": tru\n}", v, err) && err.find("json 2:") == 0);
     std::printf("parse errors point at the right place\n");
 }
+// ---------------------------------------------------------------- 길찾기
+
+// 서버 GameMgr::TracePlayer 와 같은 방식으로 seconds 동안 쫓아간다. 목표에 reach 안으로 다가가면 true.
+// use_path=false 면 길찾기 없이 직선으로만 다가간다 (예전 서버).
+bool Chase(const World &w, const NavGrid &nav, const Vec3 &half, Vec3 pos, const Vec3 &goal,
+           const std::vector<const Aabb *> &objects, bool use_path, float seconds, float reach, Vec3 *end)
+{
+    std::vector<const Aabb *> blockers;
+    w.AppendStaticBlockers(blockers);
+    blockers.insert(blockers.end(), objects.begin(), objects.end());
+    const float dt = 1.f / 60.f, speed = 480.f;
+    std::vector<Vec3> path;
+    size_t index = 0;
+    float repath_in = 0.f;
+    bool ok = false;
+    for (float t = 0.f; t < seconds; t += dt)
+    {
+        const float gx = goal.x - pos.x, gz = goal.z - pos.z;
+        if (std::sqrt(gx * gx + gz * gz) < reach)
+        {
+            ok = true;
+            break;
+        }
+        Vec3 waypoint = goal;
+        repath_in -= dt;
+        if (use_path && !nav.LineClear(pos, goal, objects))
+        {
+            if (repath_in <= 0.f)
+            {
+                if (!nav.FindPath(pos, goal, objects, path))
+                    path.clear();
+                index = 0;
+                repath_in = 0.5f;
+            }
+            while (index < path.size() && std::hypot(path[index].x - pos.x, path[index].z - pos.z) <= 5.f)
+                ++index;
+            if (index >= path.size())
+                continue;
+            waypoint = path[index];
+        }
+        const float dx = waypoint.x - pos.x, dz = waypoint.z - pos.z;
+        const float len = std::sqrt(dx * dx + dz * dz);
+        if (len < 0.001f)
+            continue;
+        const float step = (std::min)(speed * dt, len);
+        pos = physics::MoveAndSlide(pos, half, dx / len * step, dz / len * step, blockers);
+        pos.y = w.GroundY(pos.x, pos.z, w.data.physics.npcHeightOffset);
+    }
+    if (end)
+        *end = pos;
+    return ok;
+}
+
+void TestNavigation(const World &w)
+{
+    const float offset = w.data.physics.npcHeightOffset;
+    const Vec3 ogre_half{45, 65, 25}, golem_half{120, 400, 100};
+    NavGrid ogre, golem;
+    ogre.Build(w, ogre_half, offset);
+    golem.Build(w, golem_half, offset);
+    CHECK(ogre.Width() == 206 && ogre.Depth() == 206);
+
+    const std::vector<const Aabb *> none;
+    const MapObject &door = w.data.objects[6]; // start room door (1165, 4700), x=1170 벽의 통로
+    CHECK(door.kind == ObjectKind::Door);
+    const Aabb door_box = w.ObjectBox(door);
+    const std::vector<const Aabb *> closed{&door_box};
+    auto at = [&](float x, float z) { return Vec3{x, w.GroundY(x, z, offset), z}; };
+
+    // 1) 벽(x=1170) 건너편: 직선은 막혀 있고, 경로는 통로(z~4700)를 지난다
+    const Vec3 monster = at(1400, 4450), player = at(1000, 4450);
+    CHECK(!ogre.LineClear(monster, player, none));
+    std::vector<Vec3> path;
+    CHECK(ogre.FindPath(monster, player, none, path));
+    CHECK(!path.empty());
+    CHECK(std::fabs(path.back().x - player.x) < 0.01f && std::fabs(path.back().z - player.z) < 0.01f);
+    bool through_doorway = false;
+    Vec3 prev = monster;
+    for (const Vec3 &p : path)
+    {
+        CHECK(ogre.LineClear(prev, p, none) || &p == &path.back()); // 구간마다 직선으로 갈 수 있음
+        if (p.z > 4580 && p.z < 4820 && std::fabs(p.x - 1170) < 150)
+            through_doorway = true;
+        prev = p;
+    }
+    CHECK(through_doorway);
+
+    // 2) 문이 닫혀 있으면 길이 없다 (시작 방은 그 통로로만 이어짐)
+    CHECK(!ogre.FindPath(monster, player, closed, path));
+
+    // 3) 몸이 큰 골렘(폭 240)은 통로를 지나지 못한다 (물리도 똑같이 막는다)
+    CHECK(!golem.FindPath(monster, player, none, path));
+
+    // 4) 서버와 같은 방식으로 쫓아가기: 예전 직선 추적은 벽에 막히고, 길찾기는 도착한다
+    Vec3 end;
+    CHECK(!Chase(w, ogre, ogre_half, monster, player, none, false, 10.f, 80.f, &end));
+    CHECK(std::fabs(end.x - (1170 + 12.5f + ogre_half.x)) < 1.f); // 벽 동쪽 면에 붙어 멈춤
+    CHECK(Chase(w, ogre, ogre_half, monster, player, none, true, 10.f, 80.f, &end));
+    // 문이 닫혀 있으면 벽을 뚫거나 끼지 않고 이쪽에 남는다
+    CHECK(!Chase(w, ogre, ogre_half, monster, player, closed, true, 5.f, 80.f, &end));
+    CHECK(end.x > 1170);
+
+    // 5) 모든 몬스터 시작 위치는 그 몬스터 크기로 설 수 있는 칸이다
+    NavGrid magma;
+    magma.Build(w, Vec3{36, 60, 45}, offset);
+    for (const auto &m : w.data.monsters)
+    {
+        if (!m.active)
+            continue;
+        const NavGrid &g = m.type == MonsterType::Golem ? golem : m.type == MonsterType::Magma ? magma : ogre;
+        int x, z;
+        g.CellOf(m.position.x, m.position.z, x, z);
+        CHECK(g.Walkable(x, z, none));
+    }
+
+    // 6) 맵 밖이나 벽 속을 목표로 해도 멈추지 않고 끝난다
+    CHECK(!ogre.FindPath(monster, at(-500, -500), none, path));
+    ogre.FindPath(monster, at(1170, 4450), none, path); // 벽 속: 가까운 열린 칸으로 (결과는 상관없음)
+    std::printf("navigation: path around wall via doorway, closed door, golem size, chase, spawns ok\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -448,6 +571,7 @@ int main(int argc, char **argv)
     TestRayAabb();
     TestMapData(w);
     TestParseErrors(text);
+    TestNavigation(w);
 
     // 후보 경로 탐색
     World w2;
