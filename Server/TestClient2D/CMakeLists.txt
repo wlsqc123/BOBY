@@ -13,7 +13,7 @@ endif()
 
 if(WIN32)
     # 2D 테스트 클라이언트 (콘솔 창에 로그 출력)
-    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h MapView.h)
+    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h MapView.h PacketLog.h PacketTesterWindow.h)
     target_link_libraries(TestClient2D PRIVATE ws2_32 gdi32 user32)
 
     # 실제 서버에 봇 4개로 접속해서 맵 로직을 확인하는 스모크 테스트 (CI 에서 TCPServer.exe 와 함께 실행)
@@ -35,6 +35,12 @@ else()
     target_link_libraries(GameSessionTest PRIVATE Threads::Threads)
     target_compile_options(GameSessionTest PRIVATE -UNDEBUG) # assert 사용
     add_test(NAME GameSessionTest COMMAND GameSessionTest)
+
+    # 패킷 테스터 핵심: 패킷 해석, 16진수, 템플릿, 파일 기록
+    add_executable(PacketLogTest Tests/PacketLogTest.cpp)
+    target_include_directories(PacketLogTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(PacketLogTest PRIVATE -UNDEBUG)
+    add_test(NAME PacketLogTest COMMAND PacketLogTest)
 
     add_executable(RecvRingBufferTest ../../Common/Tests/RecvRingBufferTest.cpp)
     target_include_directories(RecvRingBufferTest PRIVATE ../../Common)

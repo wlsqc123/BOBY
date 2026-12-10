@@ -6,9 +6,12 @@
 //  - 조준(cameraLook)은 마우스 방향. 커서 근처 몬스터가 있으면 그 몬스터의 3D 위치를 조준한다.
 //
 // 사용법: TestClient2D.exe [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 3] [--weapon rifle|sniper|shotgun]
+//                          [--tester]
+//  - F2 (또는 --tester): 패킷 테스터 창. 주고받은 패킷 목록과 내용, 패킷 직접 보내기, 파일 기록 (PacketTesterWindow.h)
 
 #include "GameSession.h"
 #include "MapView.h"
+#include "PacketTesterWindow.h"
 #include "../../Common/GameBalance.h"
 
 #include <windowsx.h>
@@ -34,6 +37,7 @@ struct Config
     int bots = MAX_NUM_PLAYER - 1;
     WEAPON_TYPE weapon = WeaponRifle;
     std::string map_path; // 맵 파일(boby_map.json) 경로. 비어 있으면 자동으로 찾음
+    bool open_tester = false; // 시작할 때 패킷 테스터 창을 연다
 };
 
 constexpr ULONGLONG kInputIntervalMs = 33; // 내 입력 전송 주기 (~30Hz)
@@ -77,6 +81,7 @@ std::vector<std::unique_ptr<GameSession>> g_bots;
 int g_mouseX = 0, g_mouseY = 0;
 bool g_lmb = false;
 bool g_showSight = true; // V: 몬스터 감지 범위 표시
+PacketTesterWindow g_tester; // F2: 패킷 테스터
 
 // 서버가 판정한 명중 지점 (SC_SHOT 은 쏠 때 한 번만 오므로 잠깐 남겨 그린다)
 struct HitMarker
@@ -342,6 +347,8 @@ void DrawTerrain(HDC dc, const View &v)
 void ConnectAll()
 {
     g_me = std::make_unique<GameSession>("me");
+    // 접속 직후 보내는 로그인 패킷부터 기록되도록 Connect 전에 연결한다
+    g_me->onPacket = [](bool outgoing, const unsigned char *p, int n) { g_tester.OnPacket(outgoing, p, n); };
     g_bots.clear();
     g_lmb = false;
 
@@ -456,7 +463,8 @@ void Tick()
     g_hits.erase(std::remove_if(g_hits.begin(), g_hits.end(), [now](const HitMarker &h) { return h.until < now; }),
                  g_hits.end());
 
-    if (g_me && g_me->State() == SessionState::InGame && g_me->MyIndex() >= 0 && now - g_lastInputMs >= kInputIntervalMs)
+    if (g_me && g_me->State() == SessionState::InGame && g_me->MyIndex() >= 0 && now - g_lastInputMs >= kInputIntervalMs &&
+        !g_tester.manualInput)
     {
         g_lastInputMs = now;
         SendMyInput(now);
@@ -704,7 +712,7 @@ void DrawHud(HDC dc, const View &v)
 
     Text(dc, 10, v.h - 22, dim,
          L"WASD move | Mouse aim, LMB fire | R reload | E interact | Q item | Wheel zoom, Home reset | "
-         L"V sight | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
+         L"V sight | F2 packet tester | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
 }
 
 void DrawLobby(HDC dc, const View &v)
@@ -831,6 +839,9 @@ void OnKeyDown(WPARAM key)
                 g_me->SetReady(true, g_cfg.weapon); // 서버는 Ready 패킷의 weaponType 을 사용
         }
         break;
+    case VK_F2:
+        g_tester.Toggle();
+        break;
     case VK_HOME:
         g_zoom = kDefaultZoom;
         break;
@@ -904,6 +915,8 @@ bool ParseArgs(int argc, char **argv)
             g_cfg.name = std::string(v).substr(0, MAX_NUM_NAME - 1);
         else if (a == "--bots" && (v = next()))
             g_cfg.bots = (std::max)(0, (std::min)(MAX_NUM_PLAYER - 1, std::atoi(v)));
+        else if (a == "--tester")
+            g_cfg.open_tester = true;
         else if (a == "--map" && (v = next()))
             g_cfg.map_path = v;
         else if (a == "--weapon" && (v = next()))
@@ -914,7 +927,7 @@ bool ParseArgs(int argc, char **argv)
         else
         {
             std::printf("usage: TestClient2D [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 0-3] "
-                        "[--weapon rifle|sniper|shotgun] [--map path/to/boby_map.json]\n");
+                        "[--weapon rifle|sniper|shotgun] [--map path/to/boby_map.json] [--tester]\n");
             return false;
         }
     }
@@ -961,6 +974,13 @@ int main(int argc, char **argv)
     }
     ShowWindow(g_hwnd, SW_SHOW);
 
+    g_tester.session = [] { return g_me.get(); };
+    g_tester.playerName = [] { return g_cfg.name; };
+    g_tester.weapon = [] { return g_cfg.weapon; };
+    g_tester.logDirectory = ExeDirectory();
+    if (g_tester.Create(inst) && g_cfg.open_tester)
+        g_tester.Toggle();
+
     ConnectAll();
 
     bool running = true;
@@ -987,6 +1007,7 @@ int main(int argc, char **argv)
 
     g_bots.clear();
     g_me.reset();
+    g_tester.Destroy(); // g_me 의 onPacket 이 쓰므로 그 다음에
     DeleteObject(g_font);
     DeleteObject(g_bigFont);
     DeleteObject(g_mePen);
