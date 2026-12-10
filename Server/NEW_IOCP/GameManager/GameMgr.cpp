@@ -83,6 +83,27 @@ XMFLOAT3 NpcHalfExtents(Monster mob)
     }
 }
 
+// 무기 수치 (Common/GameBalance.h). 게임 시작과 부활 때 같은 값을 쓴다.
+void ApplyWeaponStats(Player &pl)
+{
+    balance::WeaponStats w = balance::kRifle;
+    switch (pl.wp_type)
+    {
+    case WeaponShotgun: w = balance::kShotgun; break;
+    case WeaponSniper: w = balance::kSniper; break;
+    default: break;
+    }
+    pl.status.attackDamage = w.damage;
+    pl.status.attackSpeed = w.attackSpeed;
+    pl.status.maxAmmo = w.maxAmmo;
+    pl.status.ammo = w.maxAmmo;
+}
+
+const balance::MonsterStats &MonsterBalance(Monster mob)
+{
+    return mob == MAGMA ? balance::kMagma : mob == GOLEM ? balance::kGolem : balance::kOgre;
+}
+
 float SecondsBetween(chrono::system_clock::time_point from, chrono::system_clock::time_point to)
 {
     return chrono::duration<float>(to - from).count();
@@ -239,32 +260,7 @@ void GameMgr::InitGame(int id[4])
             pl.shotBudget = 1.f;
             pl.status.hp = pl.status.maxhp = 100;
 
-            switch (pl.wp_type)
-            {
-            case WeaponRifle:
-                pl.status.attackSpeed = 0.15f;
-                pl.status.maxAmmo = 30;
-                pl.status.ammo = 30;
-                pl.status.attackDamage = 7.f;
-                break;
-            case WeaponShotgun:
-                pl.status.attackSpeed = 0.5f;
-                pl.status.maxAmmo = 7;
-                pl.status.ammo = 7;
-                pl.status.attackDamage = 5.f;
-
-                break;
-            case WeaponSniper:
-                pl.status.attackSpeed = 1.0f;
-                pl.status.maxAmmo = 5;
-                pl.status.ammo = 5;
-                pl.status.attackDamage = 40.f;
-
-                break;
-            default:
-                cout << "type error" << endl;
-                break;
-            }
+            ApplyWeaponStats(pl);
             pl.state = NoneState;
 
             pl.pl_look = FlatDirection(pos.x, pos.z, map.playerLookAt.x, map.playerLookAt.z);
@@ -297,31 +293,17 @@ void GameMgr::InitGame(int id[4])
 
             switch (spawn.type)
             {
-            case mapdata::MonsterType::Magma:
-                new_npc.mob = MAGMA;
-                new_npc.hp = 200;
-                new_npc.attackRange = 1300;
-                new_npc.sight = 1500;
-                new_npc.speed = 480; // 초당 (예전 서버 틱당 8, 틱은 약 60Hz)
-                new_npc.coolTime = 1000;
-                break;
-            case mapdata::MonsterType::Golem:
-                new_npc.mob = GOLEM;
-                new_npc.hp = 3500;
-                new_npc.attackRange = 300;
-                new_npc.sight = 350;
-                new_npc.speed = 600; // 초당 (예전 틱당 10)
-                new_npc.coolTime = 1800;
-                break;
-            case mapdata::MonsterType::Ogre:
-                new_npc.mob = OGRE;
-                new_npc.hp = 250;
-                new_npc.attackRange = 150;
-                new_npc.sight = 500;
-                new_npc.speed = 480; // 초당 (예전 서버 틱당 8, 틱은 약 60Hz)
-                new_npc.coolTime = 1000;
-                break;
+            case mapdata::MonsterType::Magma: new_npc.mob = MAGMA; break;
+            case mapdata::MonsterType::Golem: new_npc.mob = GOLEM; break;
+            case mapdata::MonsterType::Ogre: new_npc.mob = OGRE; break;
             }
+            // 체력, 감지 범위, 사거리, 속도, 공격 간격 (Common/GameBalance.h)
+            const balance::MonsterStats &stats = MonsterBalance(new_npc.mob);
+            new_npc.hp = stats.hp;
+            new_npc.sight = static_cast<int>(stats.sight);
+            new_npc.attackRange = static_cast<int>(stats.attackRange);
+            new_npc.speed = stats.speed;
+            new_npc.coolTime = stats.coolTimeMs;
 
             float x = spawn.position.x, z = spawn.position.z;
             if (!spawn.active)
@@ -910,30 +892,7 @@ void GameMgr::CheckPlayerDead(const int p_id)
         const int hp = arr_player[p_id].status.maxhp;
         arr_player[p_id].status = ps;
         arr_player[p_id].status.maxhp = arr_player[p_id].status.hp = Mathf::Min(hp, 100);
-        switch (arr_player[p_id].wp_type)
-        {
-        case WeaponRifle:
-            arr_player[p_id].status.attackSpeed = 0.15f;
-            arr_player[p_id].status.maxAmmo = 30;
-            arr_player[p_id].status.ammo = 30;
-            arr_player[p_id].status.attackDamage = 7.f;
-            break;
-        case WeaponShotgun:
-            arr_player[p_id].status.attackSpeed = 0.5f;
-            arr_player[p_id].status.maxAmmo = 7;
-            arr_player[p_id].status.ammo = 7;
-            arr_player[p_id].status.attackDamage = 5.f;
-            break;
-        case WeaponSniper:
-            arr_player[p_id].status.attackSpeed = 1.0f;
-            arr_player[p_id].status.maxAmmo = 5;
-            arr_player[p_id].status.ammo = 5;
-            arr_player[p_id].status.attackDamage = 50.f;
-            break;
-        default:
-            cout << "type error" << endl;
-            break;
-        }
+        ApplyWeaponStats(arr_player[p_id]);
         arr_player[p_id].activeItem = ItemEmpty;
         arr_player[p_id].state = NoneState;
         arr_player[p_id].m_slock.unlock();
@@ -1319,6 +1278,12 @@ void GameMgr::FindCollideObject(int p_id)
                     npc_[object_id].hp -= damage;
                     npc_[object_id].hp = Mathf::Max(npc_[object_id].hp, 0);
                 }
+                // 맞은 몬스터는 감지 범위 밖이라도 쏜 플레이어를 쫓는다
+                if (0 < npc_[object_id].hp && npc_[object_id].state == NoneState)
+                {
+                    npc_[object_id].destPl = p_id;
+                    npc_[object_id].state = Hit;
+                }
 
                 if (npc_[object_id].hp == 0)
                 {
@@ -1461,6 +1426,12 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
                             damage = damage + damage * arr_player[p_id].status.bossDamage * 0.01;
                         npc_[object_id].hp -= damage;
                         npc_[object_id].hp = Mathf::Max(npc_[object_id].hp, 0);
+                    }
+                    // 맞은 몬스터는 감지 범위 밖이라도 쏜 플레이어를 쫓는다
+                    if (0 < npc_[object_id].hp && npc_[object_id].state == NoneState)
+                    {
+                        npc_[object_id].destPl = p_id;
+                        npc_[object_id].state = Hit;
                     }
 
                     if (npc_[object_id].hp == 0)

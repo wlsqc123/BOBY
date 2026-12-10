@@ -19,6 +19,7 @@
 #include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
 #include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
 #include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)
+#include "../../Common/GameBalance.h"     // 데미지, 속도, 감지 범위 같은 게임 수치
 
 #include <tchar.h>
 
@@ -93,7 +94,7 @@ struct player_status
 {
     int maxhp = 0;
     int hp = 0;
-    float speed = 300.f; // 초당 이동 거리 (예전 "입력 1번당 5" 를 Veles 의 60Hz 입력 기준으로 환산)
+    float speed = balance::kPlayerSpeed; // 초당 이동 거리 (Common/GameBalance.h)
     float attackSpeed = 0;
     float attackDamage = 0;
     int heal = 0;

@@ -20,6 +20,7 @@
 #include "GameSession.h"
 
 #include "../../Common/Map/World.h"
+#include "../../Common/GameBalance.h"
 
 #include <chrono>
 #include <cmath>
@@ -256,7 +257,7 @@ int main(int argc, char **argv)
     const mapdata::MapObject &door = map.objects[6];
     const mapdata::Aabb door_box = g_world.ObjectBox(door);
     const float half_x = map.physics.playerHalfExtents.x;
-    Walk(me, Vector3{1, 0, 0}, 3.0, 16ms); // 문까지 약 610, 초당 300
+    Walk(me, Vector3{1, 0, 0}, 900.0 / balance::kPlayerSpeed, 16ms); // 문까지 약 610, 900 만큼 걷는다
     Settle(me);
     {
         const auto &p = Me(me).position;
@@ -288,9 +289,9 @@ int main(int argc, char **argv)
     }
 
     // 7. 시간 기반 이동: 같은 1초 동안 30Hz 와 60Hz 로 입력을 보내도 이동 거리가 같아야 한다
-    //    (예전처럼 "입력 1번당 5" 였다면 30Hz 는 150, 60Hz 는 300)
+    //    (예전처럼 "입력 1번당 5" 였다면 30Hz 의 이동 거리가 60Hz 의 절반)
     {
-        const float speed = 300.f; // player_status::speed 기본값 (초당)
+        const float speed = balance::kPlayerSpeed; // player_status::speed 기본값 (초당)
         float distances[2];
         const std::chrono::milliseconds intervals[2] = {33ms, 16ms};
         for (int k = 0; k < 2; ++k)
@@ -323,7 +324,7 @@ int main(int argc, char **argv)
     }
     {
         const float x_before = Me(me).position.x;
-        Walk(me, Normalize(1, 1), 1.5, 16ms); // x 쪽으로 약 300 * 0.707 * 1.5 = 318
+        Walk(me, Normalize(1, 1), 450.0 / balance::kPlayerSpeed, 16ms); // x 쪽으로 약 450 * 0.707 = 318
         Settle(me);
         const auto &p = Me(me).position;
         Report(p.z <= wall_z + 0.1f && p.x - x_before > 250.f,
