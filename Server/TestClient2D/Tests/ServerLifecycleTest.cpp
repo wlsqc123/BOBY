@@ -125,11 +125,6 @@ bool Step(GameSession *s, const KeyInput &in = KeyInput{}, const Vector3 &look =
     return PollUntil([&] { return s->SnapshotsIn() > before; }, 5000ms);
 }
 
-const player_packet &Me(GameSession *s)
-{
-    return s->Snapshot().players[s->MyIndex()];
-}
-
 bool ParseArgs(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
