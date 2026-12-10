@@ -22,6 +22,7 @@
 #include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)
 #include "../../Common/GameBalance.h"     // 데미지, 속도, 감지 범위 같은 게임 수치
 #include "ServerStats.h"                   // 동접 / 부하 측정용 카운터와 틱 시간
+#include "ServerLog.h"                     // 비동기 로그 (LOG_INFO / LOG_WARN ...)
 
 #include <tchar.h>
 
@@ -160,6 +161,11 @@ struct Player
 
     // 접속 번호: 슬롯을 새 접속자가 받을 때마다 늘린다. DB 결과처럼 늦게 오는 응답이 같은 접속의 것인지 확인한다
     unsigned int connSerial = 0;
+    // 남용 방지 (LobbyMgr): 접속 IP, 초당 패킷 토큰, 로그인 대기 시간
+    unsigned long peerIp = 0;
+    double packetTokens = 0.0;
+    std::chrono::steady_clock::time_point tokenTime{}, connectedAt{};
+    bool loginTimedOut = false;
     // DB 기록 (로그인 때 비동기로 불러옴)
     bool dbLoaded = false;
     int dbPlayCount = 0, dbClears = 0, dbBestClear = 0;

@@ -1,6 +1,7 @@
 #pragma once
 #include "../GameManager/GameMgr.h"
 #include "../DB/DBWorker.h"
+#include <unordered_map>
 
 #define SERVERIP	"127.0.0.1"
 #define SERVERPORT	9000
@@ -71,6 +72,17 @@ public:
 
     array<GameMgr, MAX_ROOM> arr_game;
     bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)
+
+    // 남용 방지 (main 에서 스레드를 만들기 전에 설정, 0 이면 끔)
+    int maxPacketsPerSec = 240; // 접속 하나의 초당 패킷 (토큰 버킷, 1초치까지 몰아 보낼 수 있음). 정상 클라이언트는 60 정도
+    int loginTimeoutSec = 10;   // 접속 후 로그인(첫 로비 패킷)까지
+    int maxConnPerIp = 32;      // IP 하나의 동시 접속
+    void check_login_timeouts(); // 0번 틱 스레드가 1초마다
+
+private:
+    std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
+
+public:
 
 public:
 };

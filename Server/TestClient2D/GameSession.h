@@ -123,7 +123,8 @@ public:
     GameSession &operator=(const GameSession &) = delete;
 
     // 블로킹 connect 후 논블로킹으로 전환하고 로그인(첫 로비) 패킷을 보낸다.
-    bool Connect(const char *ip, int port, const char *name, WEAPON_TYPE weapon)
+    // send_login = false: 접속만 하고 로그인 패킷을 보내지 않는다 (서버의 로그인 시간 제한 테스트용)
+    bool Connect(const char *ip, int port, const char *name, WEAPON_TYPE weapon, bool send_login = true)
     {
         Close("");
         ResetState();
@@ -149,6 +150,12 @@ public:
         std::snprintf(name_, sizeof(name_), "%s", name);
         weapon_ = weapon;
 
+        if (!send_login)
+        {
+            state_ = SessionState::WaitingLobby;
+            Log("connected (no login)");
+            return true;
+        }
         cs_lobby_packet login{};
         login.size = sizeof(login);
         login.type = CS_LOBBY_PACKET; // 서버는 첫 패킷의 type 을 보지 않음 (원래 클라이언트와 동일)

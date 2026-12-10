@@ -27,6 +27,7 @@ public:
     std::atomic<long long> sendFailures{0};
     std::atomic<long long> sendsPending{0}; // WSASend 를 걸고 아직 완료 통지가 오지 않은 수 (= 살아 있는 송신 버퍼)
     std::atomic<long long> accepts{0}, disconnects{0}, rejectedFull{0};
+    std::atomic<long long> floodKicks{0}, loginTimeouts{0}, ipRejected{0}; // 남용 방지로 끊은 수
 
     // ---- 설정 (main 에서 스레드를 만들기 전에)
     int reportSeconds = 5;   // 콘솔 출력 간격
@@ -103,11 +104,13 @@ public:
             std::printf("[stats] t=%.0fs users %d rooms %d (%d tick threads) | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
                         "max %.2f, over 16.7ms: %lld) | in %.0f pkt/s %.1f KB/s | out %.0f pkt/s %.1f KB/s | "
                         "send pending %lld, failed %lld | accepted %lld, disconnected %lld, full %lld | db %s queue %lld, "
-                        "%.0f jobs/s, p99 %.1f ms, max %.1f ms, failed %lld, dropped %lld\n",
+                        "%.0f jobs/s, p99 %.1f ms, max %.1f ms, failed %lld, dropped %lld | kicked: flood %lld, login timeout %lld, "
+                        "ip limit %lld\n",
                         s.time, s.users, s.rooms, tickThreads, s.tickAvg, s.tickP99, s.tickMax, worst_.tickP99, worst_.tickMax,
                         worst_.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut, s.pending, sendFailures.load(),
                         accepts.load(), disconnects.load(), rejectedFull.load(), s.db.kind, s.db.queued, s.dbDonePerSec,
-                        s.db.latencyP99, s.db.latencyMax, s.db.failed, s.db.dropped);
+                        s.db.latencyP99, s.db.latencyMax, s.db.failed, s.db.dropped, floodKicks.load(),
+                        loginTimeouts.load(), ipRejected.load());
             std::fflush(stdout);
             secondsSinceReport_ = 0;
             worst_ = Snapshot();

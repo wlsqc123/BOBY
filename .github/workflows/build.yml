@@ -130,6 +130,26 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
+      # 남용 방지: 로그인하지 않는 연결, 패킷 도배, IP 당 접속 수 (짧은 제한으로 띄운 서버)
+      - name: Abuse test (login timeout, flood, connections per IP)
+        id: abuse
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerAbuseTest.exe -Port 47920 -Title 'Abuse test' -ServerDir server -ServerArgs '--max-packets-per-sec 100 --login-timeout 2 --max-conn-per-ip 6' -TestArgs '--login-timeout 2 --max-conn-per-ip 6'
+
+      # 크래시 덤프: 일부러 크래시시켜서 덤프 파일과 로그가 남는지 (Release / Debug 빌드 모두)
+      - name: Crash dump test
+        id: crash
+        if: steps.server_release.outcome == 'success' && steps.server.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          ./.github/scripts/run-crash-test.ps1 -ServerDir server -Port 47930
+          $a = $LASTEXITCODE
+          ./.github/scripts/run-crash-test.ps1 -ServerDir server-debug -Port 47931
+          exit ($a + $LASTEXITCODE)
+
       # DB: 느린 DB(쿼리마다 300ms)에서도 로그인이 기다리지 않는지, 기록이 저장되는지. LocalDB 가 있으면 실제 SQL Server 로도
       - name: DB test (async DB thread, SQL Server LocalDB if available)
         id: dbtest
@@ -146,7 +166,7 @@ jobs:
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet --max-conn-per-ip 0' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
 
       # 스트레스 테스트: 봇을 200명씩 늘려 가며 (최대 2000) 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
       # 한계를 찾는 것이 목적이라 빌드 실패로 치지 않는다. 단계별 표는 실행 요약(Summary)과 annotation 에 남긴다.
@@ -155,7 +175,7 @@ jobs:
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet --max-conn-per-ip 0' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
 
       # 비교용: 같은 러너에서 틱 스레드 1개(예전 구조)로 같은 스트레스 테스트
       - name: Stress test baseline (1 tick thread)
@@ -163,7 +183,7 @@ jobs:
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (1 tick thread)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --tick-threads 1' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (1 tick thread)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --tick-threads 1 --max-conn-per-ip 0' -TestArgs '--step 200 --max 2000 --step-seconds 15 --ramp 200 --threads 4 --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.load.outcome != 'skipped'
@@ -182,6 +202,8 @@ jobs:
             LoadTest.exe.log
             server-47902.log
             server-47903.log
+            crash-test-*.log
+            server-47920.log
           if-no-files-found: warn
           retention-days: 30
 
@@ -225,6 +247,8 @@ jobs:
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
             'DbTest'       = '${{ steps.dbtest.outcome }}'
+            'AbuseTest'    = '${{ steps.abuse.outcome }}'
+            'CrashDump'    = '${{ steps.crash.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
             'Stress1Thread' = '${{ steps.stress_single.outcome }}'
           }

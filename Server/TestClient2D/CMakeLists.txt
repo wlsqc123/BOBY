@@ -26,6 +26,11 @@ if(WIN32)
     target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
 
+    # 남용 방지: 로그인 시간 제한, 패킷 도배, IP 당 접속 수
+    add_executable(ServerAbuseTest Tests/ServerAbuseTest.cpp)
+    target_include_directories(ServerAbuseTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerAbuseTest PRIVATE ws2_32)
+
     # DB 통합 테스트: 기록 저장 / 불러오기, 느린 DB 에서도 로그인이 기다리지 않는지
     add_executable(ServerDbTest Tests/ServerDbTest.cpp)
     target_include_directories(ServerDbTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

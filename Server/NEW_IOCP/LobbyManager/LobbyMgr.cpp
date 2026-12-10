@@ -45,7 +45,32 @@ void LobbyMgr::StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp)
         if (!PostQueuedCompletionStatus(iocp, 0, 0, &c->m_over))
             delete c; // 큐에 못 넣으면 결과를 버린다 (서버 종료 중)
     });
-    cout << "[db] " << db.Kind() << (db.Connected() ? " connected" : " NOT connected: " + db.LastError()) << endl;
+    if (db.Connected())
+        LOG_INFO("[db] %s connected", db.Kind());
+    else
+        LOG_ERROR("[db] %s NOT connected: %s", db.Kind(), db.LastError().c_str());
+}
+
+void LobbyMgr::check_login_timeouts()
+{
+    // 0번 틱 스레드. 접속만 하고 로그인하지 않는 연결(슬롯만 차지하는 공격 등)을 정리한다.
+    // 정리(disconnect)는 워커 스레드가 한다: 소켓을 shutdown 하면 걸려 있는 수신이 끝나며 워커가 disconnect 한다.
+    static auto last = chrono::steady_clock::now();
+    const auto now = chrono::steady_clock::now();
+    if (loginTimeoutSec <= 0 || now - last < chrono::seconds(1))
+        return;
+    last = now;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        Player &pl = arr_player[i];
+        lock_guard<mutex> gl{pl.m_slock};
+        if (pl.m_state != PLST_CONNECTED || pl.loginTimedOut || now - pl.connectedAt < chrono::seconds(loginTimeoutSec))
+            continue;
+        pl.loginTimedOut = true;
+        ++g_stats.loginTimeouts;
+        LOG_WARN("player %d: no login within %d s, disconnect", i, loginTimeoutSec);
+        shutdown(pl.m_socket, SD_BOTH);
+    }
 }
 
 void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db::PlayerRecord &record)
@@ -56,7 +81,7 @@ void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db
         return;
     if (!ok)
     {
-        cout << "[db] could not load " << pl.name << ": " << db.LastError() << endl;
+        LOG_WARN("[db] could not load %s: %s", pl.name, db.LastError().c_str());
         return;
     }
     pl.dbLoaded = true;
@@ -64,15 +89,15 @@ void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db
     pl.dbClears = record.clears;
     pl.dbBestClear = record.bestClearSeconds;
     if (!quietDisconnects)
-        cout << "[db] " << pl.name << (record.created ? " (new)" : "") << ": " << record.playCount << " games, "
-             << record.clears << " clears, best " << record.bestClearSeconds << " s" << endl;
+        LOG_INFO("[db] %s%s: %d games, %d clears, best %d s", pl.name, record.created ? " (new)" : "",
+                 record.playCount, record.clears, record.bestClearSeconds);
     if (pl.m_state == PLST_INLOBBY && pl.r_id >= 0)
         broadcast_lobby(pl.r_id); // 로비 목록에 기록을 채워 다시 보낸다
 }
 
 void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 {
-    cout << "Running Worker Thread" << endl;
+    LOG_INFO("IOCP worker thread running");
 
     while (true)
     {
@@ -121,15 +146,44 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 
             // 완전한 패킷만 꺼내 처리한다. 불완전한 패킷은 링 버퍼에 그대로 남는다(복사 없음).
             // size 가 [size+type, MAX_BUFFER] 를 벗어나면 비정상 패킷이다.
+            // 초당 패킷 제한 (토큰 버킷): 1초에 maxPacketsPerSec 개씩 채워지고, 1초치까지 쌓인다.
+            // 다 쓰면 패킷 도배로 보고 끊는다 (정상 클라이언트는 입력 60Hz 정도)
+            bool flooded = false;
+            const auto now = chrono::steady_clock::now();
+            if (maxPacketsPerSec > 0)
+            {
+                const double elapsed = chrono::duration<double>(now - pl.tokenTime).count();
+                pl.packetTokens = (std::min)(static_cast<double>(maxPacketsPerSec),
+                                             pl.packetTokens + elapsed * maxPacketsPerSec);
+                pl.tokenTime = now;
+            }
             bool valid = ring.DispatchPackets(MIN_PACKET_SIZE, MAX_BUFFER,
                                               [&](unsigned char *packet) {
                                                   ++g_stats.packetsIn;
-                                                  if (pl.m_state != PLST_CLOSING && pl.m_state != PLST_FREE)
-                                                      process_packet(key, packet);
+                                                  if (flooded || pl.m_state == PLST_CLOSING || pl.m_state == PLST_FREE)
+                                                      return;
+                                                  if (maxPacketsPerSec > 0)
+                                                  {
+                                                      if (pl.packetTokens < 1.0)
+                                                      {
+                                                          flooded = true;
+                                                          return;
+                                                      }
+                                                      pl.packetTokens -= 1.0;
+                                                  }
+                                                  process_packet(key, packet);
                                               });
             if (!valid)
             {
-                cout << "invalid packet size from player " << key << ", disconnect" << endl;
+                LOG_WARN("player %d: invalid packet size, disconnect", key);
+                disconnect(key);
+                break;
+            }
+            if (flooded)
+            {
+                ++g_stats.floodKicks;
+                LOG_WARN("player %d (%s): more than %d packets/s, disconnect (flood)", key, pl.name,
+                         maxPacketsPerSec);
                 disconnect(key);
                 break;
             }
@@ -161,9 +215,28 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             else
             {
                 ++g_stats.accepts;
-                int c_id = get_new_player_id(ex_over->m_csocket);
+                // 접속한 쪽의 IP (AcceptEx 가 버퍼에 주소를 남긴다). IP 하나의 동시 접속 수를 제한한다.
+                sockaddr *local = nullptr, *remote = nullptr;
+                int local_len = 0, remote_len = 0;
+                GetAcceptExSockaddrs(ex_over->m_packetbuf, 0, 32, 32, &local, &local_len, &remote, &remote_len);
+                const unsigned long ip =
+                    remote && remote->sa_family == AF_INET ? reinterpret_cast<sockaddr_in *>(remote)->sin_addr.s_addr : 0;
+                int c_id = -1;
+                if (maxConnPerIp > 0 && ipConnections_[ip] >= maxConnPerIp)
+                {
+                    ++g_stats.ipRejected;
+                    char text[INET_ADDRSTRLEN] = "?";
+                    if (remote && remote->sa_family == AF_INET)
+                        inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(remote)->sin_addr, text, sizeof(text));
+                    LOG_WARN("connection from %s refused: already %d connections from this IP", text, maxConnPerIp);
+                    closesocket(ex_over->m_csocket);
+                }
+                else
+                    c_id = get_new_player_id(ex_over->m_csocket);
                 if (-1 != c_id)
                 {
+                    ++ipConnections_[ip];
+                    arr_player[c_id].peerIp = ip;
                     CreateIoCompletionPort(reinterpret_cast<HANDLE>(arr_player[c_id].m_socket), h_iocp, c_id, 0);
                     do_recv(c_id);
                 }
@@ -217,8 +290,11 @@ void LobbyMgr::disconnect(int p_id)
     if (previous != PLST_CLOSING)
     {
         ++g_stats.disconnects;
+        auto it = ipConnections_.find(pl.peerIp);
+        if (it != ipConnections_.end() && --it->second <= 0)
+            ipConnections_.erase(it);
         if (!quietDisconnects)
-            cout << "player " << p_id << " disconnected" << endl;
+            LOG_INFO("player %d disconnected", p_id);
         // 처음 끊길 때 한 번만: 로비 / 게임에서 뺀다
         if (previous == PLST_INLOBBY || previous == PLST_INGAME)
             leave_room(p_id, previous);
@@ -227,13 +303,17 @@ void LobbyMgr::disconnect(int p_id)
 
 void LobbyMgr::display_error(const char *msg, int err_no)
 {
-    WCHAR *lpMsgBuf;
-    FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
-                  nullptr, err_no, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                  (LPTSTR)&lpMsgBuf, 0, nullptr);
-    cout << msg;
-    wcout << lpMsgBuf << endl;
-    LocalFree(lpMsgBuf);
+    // 예전에는 WCHAR 버퍼를 MultiByte 용 FormatMessage 에 넘겨서 오류 문구가 깨져 나왔다 ("WSASend : " 뒤가 비어 있음)
+    char *text = nullptr;
+    FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                   nullptr, err_no, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), reinterpret_cast<LPSTR>(&text), 0,
+                   nullptr);
+    std::string reason = text ? text : "";
+    while (!reason.empty() && (reason.back() == '\n' || reason.back() == '\r' || reason.back() == ' '))
+        reason.pop_back();
+    LOG_WARN("%s error %d: %s", msg, err_no, reason.c_str());
+    if (text)
+        LocalFree(text);
 }
 
 void LobbyMgr::do_recv(int key)
@@ -245,7 +325,7 @@ void LobbyMgr::do_recv(int key)
     if (0 == buf_count)
     {
         // 패킷 최대 크기가 버퍼 크기 이하라서 정상이라면 일어나지 않는다.
-        cout << "recv buffer full for player " << key << ", disconnect" << endl;
+        LOG_WARN("player %d: receive buffer full, disconnect", key);
         disconnect(key);
         return;
     }
@@ -361,8 +441,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         const int expected = ExpectedPacketSize(arr_player[p_id].m_state);
         if (expected != 0 && packet_size != expected)
         {
-            cout << "player " << p_id << ": ignored packet of " << packet_size << " bytes (expected " << expected
-                 << ")" << endl;
+            LOG_WARN("player %d: ignored packet of %d bytes (expected %d)", p_id, packet_size, expected);
             return;
         }
     }
@@ -384,7 +463,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         const int r_id = get_new_room_id(p_id);
         if (r_id < 0)
         {
-            cout << "no free room for player " << p_id << ", disconnect" << endl;
+            LOG_WARN("no free room for player %d, disconnect", p_id);
             disconnect(p_id);
             break;
         }
@@ -398,7 +477,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
             if (!db.LoadPlayer(arr_player[p_id].name, [this, p_id, serial](bool ok, const db::PlayerRecord &r) {
                     on_player_loaded(p_id, serial, ok, r);
                 }))
-                cout << "[db] queue full, record not loaded for " << arr_player[p_id].name << endl;
+                LOG_WARN("[db] queue full, record not loaded for %s", arr_player[p_id].name);
         }
 
         LOBBY_PLAYER_INFO info;
@@ -445,7 +524,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         // 게임 시작 순서: LOBBY_TO_GAME 을 먼저 보내고 게임을 초기화한다. InitGame 이 SC_GAME_START 를
         // 방의 송신 목록에 넣고 방을 켜면, AI 스레드가 그 뒤로 스냅샷을 보낸다. (같은 스레드가 차례로 보내므로
         // 클라이언트는 항상 LOBBY_TO_GAME -> GAME_START -> SNAPSHOT 순서로 받는다)
-        cout << "room " << r_id << ": all ready, game start" << endl;
+        LOG_INFO("room %d: all ready, game start", r_id);
         int id[MAX_NUM_PLAYER];
         for (int i = 0; i < MAX_NUM_PLAYER; ++i)
         {
@@ -488,6 +567,9 @@ int LobbyMgr::get_new_player_id(SOCKET p_socket)
             pl.m_recv_ring.Reset();
             pl.name[0] = 0;
             ++pl.connSerial;
+            pl.connectedAt = pl.tokenTime = chrono::steady_clock::now();
+            pl.packetTokens = maxPacketsPerSec;
+            pl.loginTimedOut = false;
             pl.dbLoaded = false;
             pl.dbPlayCount = pl.dbClears = pl.dbBestClear = 0;
             pl.r_id = -1;
@@ -551,16 +633,16 @@ void LobbyMgr::leave_room(int p_id, PL_STATE previous)
             result.name = arr_player[p_id].name;
             arr_game[r_id].SessionInfo(result.playSeconds, result.cleared, result.clearSeconds);
             if (!db.SaveSession(result))
-                cout << "[db] queue full, result not saved for " << result.name << endl;
+                LOG_WARN("[db] queue full, result not saved for %s", result.name.c_str());
         }
         const int remaining = arr_game[r_id].RemovePlayer(p_id);
-        cout << "room " << r_id << ": player " << p_id << " left the game, " << remaining << " remaining" << endl;
+        LOG_INFO("room %d: player %d left the game, %d remaining", r_id, p_id, remaining);
         if (remaining == 0)
         {
             arr_game[r_id].EndGame();
             pl.clear();
             room.inGame = false;
-            cout << "room " << r_id << ": empty, ready for a new game" << endl;
+            LOG_INFO("room %d: empty, ready for a new game", r_id);
         }
     }
 }
@@ -618,6 +700,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
                            running);
         if (thread_index == 0)
         {
+            check_login_timeouts();
             g_stats.MaybeReport(
                 [this] {
                     int users = 0;

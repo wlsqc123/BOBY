@@ -18,6 +18,9 @@ veles\Veles.exe             3D 클라이언트 (Debug)
      예) --db "odbc:Driver={ODBC Driver 17 for SQL Server};Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;"
      DB 는 전용 스레드가 처리하므로 느려도 게임이 멈추지 않습니다 (--db-latency-ms 300 으로 확인 가능).
      로비에 플레이어별 기록(게임 수, 클리어 수, 최고 기록)이 표시됩니다.
+   - 운영: --log server.log (로그 파일, 비동기 기록), 크래시 시 server 폴더에 crash_<시각>.dmp (Visual Studio 로 열기)
+     남용 방지: --max-packets-per-sec 240 (도배), --login-timeout 10 (로그인 안 하는 연결), --max-conn-per-ip 32
+     (괄호는 기본값, 0 이면 끔. 한 PC 에서 봇 수백 개를 붙이는 부하 테스트는 --max-conn-per-ip 0 으로)
    - "ODBC connect failed" 가 나와도 정상입니다 (DB 없이도 게임은 진행됨)
    - Windows 방화벽 허용 창이 뜨면 허용
 2. testclient\TestClient2D.exe 실행

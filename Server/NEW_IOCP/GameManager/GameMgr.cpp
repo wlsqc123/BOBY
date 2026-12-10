@@ -156,13 +156,13 @@ const mapdata::World &GameMgr::SharedWorld()
         const std::string exe_dir = ExecutableDirectory();
         if (!w->LoadFirst(mapdata::World::CandidatePaths(exe_dir), error) || !ValidateForProtocol(w->data, error))
         {
-            cout << "[map] failed to load the map: " << error << endl;
-            cout << "[map] put Map/boby_map.json and Map/map1.raw next to the server executable" << endl;
+            LOG_ERROR("[map] failed to load the map: %s", error.c_str());
+            LOG_ERROR("[map] put Map/boby_map.json and Map/map1.raw next to the server executable");
+            g_log.Flush();
             exit(1);
         }
-        cout << "[map] loaded " << w->path << " (" << w->data.WallTiles().size() << " wall tiles -> "
-             << w->wallBoxes.size() << " boxes, " << w->fenceBoxes.size() << " fences, " << w->data.zones.size()
-             << " zones)" << endl;
+        LOG_INFO("[map] loaded %s (%zu wall tiles -> %zu boxes, %zu fences, %zu zones)", w->path.c_str(),
+                 w->data.WallTiles().size(), w->wallBoxes.size(), w->fenceBoxes.size(), w->data.zones.size());
         return w;
     }();
     return *world;
@@ -180,8 +180,7 @@ const mapdata::NavGrid &GameMgr::SharedNav(Monster mob)
             const XMFLOAT3 h = NpcHalfExtents(kinds[i]);
             g[i].Build(world, mapdata::Vec3{h.x, h.y, h.z}, world.data.physics.npcHeightOffset);
         }
-        cout << "[map] navigation grids " << g[0].Width() << "x" << g[0].Depth() << " (cell "
-             << g[0].CellSize() << ")" << endl;
+        LOG_INFO("[map] navigation grids %dx%d (cell %.0f)", g[0].Width(), g[0].Depth(), g[0].CellSize());
         return g;
     }();
     return grids[mob == MAGMA ? 0 : mob == GOLEM ? 1 : 2];
@@ -660,7 +659,6 @@ void GameMgr::UpdateLocked()
                     arr_player[p.id].status.hp = Mathf::Max(arr_player[p.id].status.hp - 10, 0);
                 ra.activeEnable = false;
 
-                cout << "range Attack" << endl;
                 break;
             }
         }
@@ -1093,8 +1091,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
                     dx * dx + dz * dz <= kLootRange * kLootRange; // 가까이 있을 때만
         }
         if (!valid)
-            cout << "player " << p_id << ": rejected item pickup (chest " << chest_id << ", item " << item_id << ")"
-                 << endl;
+            LOG_WARN("player %d: rejected item pickup (chest %d, item %d)", p_id, chest_id, item_id);
         else
         {
             item_status &item = interactions_[chest_id].item[item_id];
