@@ -223,8 +223,57 @@ void LobbyMgr::do_send(int p_id, void *p)
     }
 }
 
+namespace
+{
+// 클라이언트가 보낸 이름을 안전하게 복사한다. NUL 이 없어도 버퍼를 넘지 않고,
+// 제어 문자는 '?' 로 바꾼다.
+void CopyName(char (&dst)[MAX_NUM_NAME], const char *src)
+{
+    int i = 0;
+    for (; i < MAX_NUM_NAME - 1 && src[i] != '\0'; ++i)
+        dst[i] = static_cast<unsigned char>(src[i]) < 0x20 ? '?' : src[i];
+    dst[i] = '\0';
+    if (i == 0)
+    {
+        const char fallback[] = "player";
+        memcpy(dst, fallback, sizeof(fallback));
+    }
+}
+
+WEAPON_TYPE ValidWeapon(int weapon)
+{
+    return (weapon >= WeaponRifle && weapon <= WeaponShotgun) ? static_cast<WEAPON_TYPE>(weapon) : WeaponRifle;
+}
+
+// 상태별로 받을 수 있는 패킷 크기. 다르면 구조체로 읽지 않고 버린다.
+int ExpectedPacketSize(PL_STATE state)
+{
+    switch (state)
+    {
+    case PLST_CONNECTED:
+    case PLST_INLOBBY: return sizeof(cs_lobby_packet);
+    case PLST_INGAME: return sizeof(cs_ingame_packet);
+    default: return 0;
+    }
+}
+} // namespace
+
 void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 {
+    // 패킷 크기가 지금 상태에서 받을 구조체와 다르면 버린다.
+    // (작은 패킷을 큰 구조체로 읽으면 수신 버퍼 밖을 읽게 된다)
+    {
+        int packet_size;
+        memcpy(&packet_size, p_buf, sizeof(int));
+        const int expected = ExpectedPacketSize(arr_player[p_id].m_state);
+        if (expected != 0 && packet_size != expected)
+        {
+            cout << "player " << p_id << ": ignored packet of " << packet_size << " bytes (expected " << expected
+                 << ")" << endl;
+            return;
+        }
+    }
+
     switch (arr_player[p_id].m_state)
     {
     case PLST_FREE:
@@ -233,8 +282,8 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
     {
         auto cspacket = reinterpret_cast<cs_lobby_packet *>(p_buf);
 
-        // 플레이어 닉네임을 받아서 저장.
-        strcpy(arr_player[p_id].name, cspacket->name);
+        // 플레이어 닉네임을 받아서 저장 (길이 제한, NUL 보장)
+        CopyName(arr_player[p_id].name, cspacket->name);
         int r_id = 0; // room id를 찾아야 함
 
         arr_player[p_id].r_id = r_id;
@@ -244,7 +293,7 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         if (arr_lobby[r_id].pl.size() < MAX_NUM_PLAYER)
         {
             LOBBY_PLAYER_INFO info;
-            strcpy(info.name, arr_player[p_id].name);
+            CopyName(info.name, arr_player[p_id].name);
             info.ready = false;
             info.id = p_id;
             arr_lobby[r_id].pl.emplace_back(info);
@@ -268,9 +317,18 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         sc_lobby_packet scpacket;
 
         int r_id = arr_player[p_id].r_id;
-        arr_lobby[r_id].pl[p_id].ready = cspacket->isReady;
-        arr_player[p_id].ready = cspacket->isReady;
-        arr_player[p_id].wp_type = cspacket->weaponType;
+        // 로비 목록에서 이 플레이어를 id 로 찾는다 (예전에는 pl[p_id] 로 전역 번호를 인덱스로 써서
+        // 다섯 번째 접속자부터 목록 밖에 썼다). 목록에 없으면(방이 가득 찼던 경우) 무시한다.
+        LOBBY_PLAYER_INFO *entry = nullptr;
+        for (auto &info : arr_lobby[r_id].pl)
+            if (info.id == p_id)
+                entry = &info;
+        if (entry == nullptr)
+            break;
+        const bool ready = cspacket->isReady != 0;
+        entry->ready = ready;
+        arr_player[p_id].ready = ready;
+        arr_player[p_id].wp_type = ValidWeapon(cspacket->weaponType);
         scpacket = get_packet(r_id);
 
         if (arr_lobby[r_id].pl.size() == MAX_NUM_PLAYER &&
@@ -348,14 +406,20 @@ int LobbyMgr::get_new_room_id(int p_id)
 
 sc_lobby_packet LobbyMgr::get_packet(int r_id)
 {
-    sc_lobby_packet packet;
+    // 로비 순서(슬롯)대로 채운다. 예전에는 infos[전역 플레이어 번호] 에 써서 번호가 4 이상이면
+    // 배열 밖을 썼고, Ready 는 슬롯 0 에만 채웠다. 빈 슬롯은 0 으로 둔다.
+    sc_lobby_packet packet{};
+    packet.size = sizeof(sc_lobby_packet);
+    packet.type = SC_LOBBY_PACKET;
 
+    int slot = 0;
     for (auto &au : arr_lobby[r_id].pl)
     {
-        strcpy(packet.infos[au.id].name, au.name);
-        packet.size = sizeof(sc_lobby_packet);
-        packet.type = SC_LOBBY_PACKET;
-        packet.infos->isReady = arr_player[au.id].ready;
+        if (slot >= MAX_NUM_PLAYER)
+            break;
+        CopyName(packet.infos[slot].name, au.name);
+        packet.infos[slot].isReady = au.ready;
+        ++slot;
     }
 
     return packet;
