@@ -3,6 +3,7 @@
 #include "iostream"
 #include <MSWSock.h>
 #include <cstdlib>
+#include <string>
 
 using namespace std;
 using namespace chrono;
@@ -24,13 +25,25 @@ void lobby(HANDLE h_iocp, SOCKET l_socket)
 
 int main(int argc, char *argv[])
 {
-    // 포트: 첫 번째 인자 (생략하면 SERVERPORT). 테스트에서 다른 포트로 띄울 때 사용
-    const int port = argc > 1 ? atoi(argv[1]) : SERVERPORT;
-    if (port <= 0 || port > 65535)
+    // 사용법: TCPServer [port] [--cheats]
+    //  port     : 생략하면 SERVERPORT. 테스트에서 다른 포트로 띄울 때 사용
+    //  --cheats : 디버그 치트 키(B/N 순간이동, M 공격력 500)를 켠다. 기본은 꺼짐
+    int port = SERVERPORT;
+    for (int i = 1; i < argc; ++i)
     {
-        cout << "usage: TCPServer [port]  (default " << SERVERPORT << ")" << endl;
-        return 1;
+        const std::string arg = argv[i];
+        if (arg == "--cheats")
+            GameMgr::cheatsEnabled = true;
+        else
+            port = atoi(argv[i]);
+        if (port <= 0 || port > 65535)
+        {
+            cout << "usage: TCPServer [port] [--cheats]  (default port " << SERVERPORT << ")" << endl;
+            return 1;
+        }
     }
+    if (GameMgr::cheatsEnabled)
+        cout << "debug cheats enabled (B/N warp, M damage)" << endl;
 
     WSADATA WSAData;
     WSAStartup(MAKEWORD(2, 2), &WSAData);

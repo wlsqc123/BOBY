@@ -124,6 +124,8 @@ constexpr float kLootRange = 300.f;     // 상자에서 아이템을 꺼낼 수 
 constexpr float kMaxShotBudget = 2.f;   // 사격 여유분 (네트워크 지연으로 입력이 몰려 와도 정상 사격은 통과)
 } // namespace
 
+bool GameMgr::cheatsEnabled = false;
+
 const mapdata::World &GameMgr::SharedWorld()
 {
     // 함수 안 static 초기화는 한 번만, 스레드 안전하게 실행된다
@@ -869,11 +871,11 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
             pl.activeItem = ItemEmpty;
         }
 
-        // 디버그 순간이동 (B, N): 위치와 구역은 맵 파일의 debugWarps
+        // 디버그 순간이동 (B, N): 위치와 구역은 맵 파일의 debugWarps. 서버를 --cheats 로 띄웠을 때만
         for (const auto &warp : world_->data.warps)
         {
-            const bool pressed = (warp.key == "B" && cs_packet->input.Key_B) ||
-                                 (warp.key == "N" && cs_packet->input.Key_N);
+            const bool pressed = cheatsEnabled && ((warp.key == "B" && cs_packet->input.Key_B) ||
+                                                   (warp.key == "N" && cs_packet->input.Key_N));
             if (!pressed)
                 continue;
             pl.CurPos = Vector3(warp.position.x,
@@ -882,7 +884,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
             pl.fallSpeed = 0.f;
             currentZoneLevel_ = warp.zone;
         }
-        if (cs_packet->input.Key_M == true)
+        if (cheatsEnabled && cs_packet->input.Key_M == true)
         {
             pl.status.attackDamage = 500;
         }

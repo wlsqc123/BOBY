@@ -53,6 +53,10 @@ public:
     int roomId;
     int playerIds[MAX_NUM_PLAYER];
 
+    // 디버그 치트 키 (B/N 순간이동, M 공격력 500). 기본은 꺼짐: 서버를 --cheats 로 실행할 때만 켠다.
+    // 스레드를 만들기 전에 main 에서 한 번만 설정한다.
+    static bool cheatsEnabled;
+
     // 공용 맵을 로드한다 (처음 한 번). 실패하면 이유를 출력하고 서버를 종료한다.
     static const mapdata::World &SharedWorld();
 
