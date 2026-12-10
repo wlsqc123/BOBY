@@ -9,6 +9,7 @@
 
 #include "GameSession.h"
 #include "MapView.h"
+#include "../../Common/GameBalance.h"
 
 #include <windowsx.h>
 
@@ -75,6 +76,7 @@ std::vector<std::unique_ptr<GameSession>> g_bots;
 
 int g_mouseX = 0, g_mouseY = 0;
 bool g_lmb = false;
+bool g_showSight = true; // V: 몬스터 감지 범위 표시
 float g_zoom = kDefaultZoom;
 
 ULONGLONG g_lastInputMs = 0, g_lastBotMs = 0, g_lastShotMs = 0, g_flashUntilMs = 0;
@@ -519,6 +521,23 @@ void DrawWorld(HDC dc, const View &v)
             Circle(dc, p, Px(20, v.zoom, 3), RGB(255, 150, 40), RGB(255, 110, 0), true);
         }
 
+    // 몬스터 감지 범위: 지금 구역의 몬스터만 플레이어를 감지한다 (서버 GameMgr::Update)
+    const player_packet *me_for_sight;
+    if (g_showSight && MyPlayer(&me_for_sight))
+    {
+        const auto &spawns = g_map.World().data.monsters;
+        for (int i = 0; i < MAX_NUM_OBJECT && i < static_cast<int>(spawns.size()); ++i)
+        {
+            const auto &n = snap.npcs[i];
+            if (!NpcAlive(n) || spawns[i].zone != me_for_sight->zoneNumber)
+                continue;
+            const float sight = i < NUM_MAGMA_MONSTERS                       ? balance::kMagma.sight
+                                : i < NUM_MAGMA_MONSTERS + NUM_GOLEM_MONSTER ? balance::kGolem.sight
+                                                                              : balance::kOgre.sight;
+            Circle(dc, v.ToScreen(n.position.x, n.position.z), Px(sight, v.zoom, 1), RGB(110, 70, 70), 0, false);
+        }
+    }
+
     // 몬스터: 0~8 마그마, 9 골렘, 10~17 오거
     for (int i = 0; i < MAX_NUM_OBJECT; ++i)
     {
@@ -657,7 +676,7 @@ void DrawHud(HDC dc, const View &v)
 
     Text(dc, 10, v.h - 22, dim,
          L"WASD move | Mouse aim, LMB fire | R reload | E interact | Q item | Wheel zoom, Home reset | "
-         L"B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
+         L"V sight | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
 }
 
 void DrawLobby(HDC dc, const View &v)
@@ -786,6 +805,9 @@ void OnKeyDown(WPARAM key)
         break;
     case VK_HOME:
         g_zoom = kDefaultZoom;
+        break;
+    case 'V':
+        g_showSight = !g_showSight;
         break;
     default:
         break;
