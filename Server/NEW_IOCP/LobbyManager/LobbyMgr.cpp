@@ -32,45 +32,47 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 
     while (true)
     {
-        DWORD num_bytes;
-        ULONG_PTR ikey;
-        WSAOVERLAPPED *over;
+        DWORD num_bytes = 0;
+        ULONG_PTR ikey = 0;
+        WSAOVERLAPPED *over = nullptr;
 
-        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes,
-                                             &ikey, &over, INFINITE);
-
-        int key = static_cast<int>(ikey);
-        if (FALSE == ret)
+        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, INFINITE);
+        if (over == nullptr)
         {
-            if (SERVERID == key)
-            {
-                //display_error("GQCS : ", WSAGetLastError());
-                //exit(-1);
-            }
-            else
-            {
-                display_error("GQCS : ", WSAGetLastError());
-                disconnect(key);
-            }
-        }
-        if ((key != SERVERID) && (0 == num_bytes))
-        {
-            //disconnect(key);
+            // 완료된 작업 없이 실패 (IOCP 자체 오류)
+            display_error("GQCS : ", WSAGetLastError());
             continue;
         }
+
+        // 완료 키가 아니라 작업 종류로 구분한다. 리슨 소켓의 키(SERVERID = 0)와 0번 플레이어 슬롯이
+        // 같은 키를 써서, 예전에는 0번 플레이어의 오류와 접속 종료가 무시됐다.
+        const int key = static_cast<int>(ikey);
         auto ex_over = reinterpret_cast<EX_OVER *>(over);
 
         switch (ex_over->m_op)
         {
         case OP_RECV:
         {
-            auto &ring = arr_player[key].m_recv_ring;
+            Player &pl = arr_player[key];
+            pl.m_recvPending = false;
+
+            // 0 바이트: 상대가 연결을 정상 종료. 실패: 연결 끊김. CLOSING: 닫는 중이던 연결의 마지막 통지
+            if (FALSE == ret || 0 == num_bytes || pl.m_state == PLST_CLOSING || pl.m_state == PLST_FREE)
+            {
+                disconnect(key);
+                break;
+            }
+
+            auto &ring = pl.m_recv_ring;
             ring.CommitWrite(num_bytes); // WSARecv 가 링 버퍼에 직접 쓴 만큼 write 위치 이동
 
             // 완전한 패킷만 꺼내 처리한다. 불완전한 패킷은 링 버퍼에 그대로 남는다(복사 없음).
             // size 가 [size+type, MAX_BUFFER] 를 벗어나면 비정상 패킷이다.
             bool valid = ring.DispatchPackets(MIN_PACKET_SIZE, MAX_BUFFER,
-                                              [&](unsigned char *packet) { process_packet(key, packet); });
+                                              [&](unsigned char *packet) {
+                                                  if (pl.m_state != PLST_CLOSING && pl.m_state != PLST_FREE)
+                                                      process_packet(key, packet);
+                                              });
             if (!valid)
             {
                 cout << "invalid packet size from player " << key << ", disconnect" << endl;
@@ -78,50 +80,49 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                 break;
             }
 
-            do_recv(key);
-
+            // 처리 중에 끊겼으면 (송신 실패 등) 다시 받지 않는다
+            if (pl.m_state != PLST_CLOSING && pl.m_state != PLST_FREE)
+                do_recv(key);
             break;
         }
         case OP_SEND:
         {
-            //
+            // 송신 실패 통지는 그 송신의 소켓이 지금 이 슬롯의 소켓일 때만 처리한다.
+            // (이미 끊겨서 새 접속자가 받은 슬롯이면 무시)
+            if (FALSE == ret && arr_player[key].m_socket == ex_over->m_csocket)
+                disconnect(key);
             delete ex_over;
             break;
         }
         case OP_ACCEPT:
         {
-            //
-            int c_id = get_new_player_id(ex_over->m_csocket);
-            if (-1 != c_id)
+            if (FALSE == ret)
             {
-                arr_player[c_id].m_recv_over.m_op = OP_RECV;
-                arr_player[c_id].m_recv_ring.Reset();
-                CreateIoCompletionPort(
-                    reinterpret_cast<HANDLE>(arr_player[c_id].m_socket), h_iocp, c_id, 0);
-
-                //arr_player[c_id].CurPos.x -= 2000.f;
-                //arr_player[c_id].CurPos.z -= 2000.f;
-
-
-                sc_ingame_packet scpacket;
-                scpacket.playerId = c_id;
-                scpacket.type = SC_SET_ID_PACKET;
-                do_recv(c_id);
+                display_error("AcceptEx : ", WSAGetLastError());
+                closesocket(ex_over->m_csocket);
             }
             else
             {
-                // 빈 슬롯이 없으면 c_id == -1 이므로 arr_player 대신 accept 된 소켓을 직접 닫는다.
-                closesocket(ex_over->m_csocket);
+                int c_id = get_new_player_id(ex_over->m_csocket);
+                if (-1 != c_id)
+                {
+                    CreateIoCompletionPort(reinterpret_cast<HANDLE>(arr_player[c_id].m_socket), h_iocp, c_id, 0);
+                    do_recv(c_id);
+                }
+                else
+                {
+                    // 빈 슬롯이 없으면 accept 된 소켓을 바로 닫는다.
+                    closesocket(ex_over->m_csocket);
+                }
             }
 
+            // 다음 접속을 기다린다
             memset(&ex_over->m_over, 0, sizeof(ex_over->m_over));
             SOCKET c_socket = WSASocket(AF_INET, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED);
             ex_over->m_csocket = c_socket;
-            AcceptEx(l_socket, c_socket,
-                     ex_over->m_packetbuf, 0, 32, 32, nullptr, &ex_over->m_over);
-
+            AcceptEx(l_socket, c_socket, ex_over->m_packetbuf, 0, 32, 32, nullptr, &ex_over->m_over);
+            break;
         }
-        break;
         }
     }
 }
@@ -136,20 +137,26 @@ void LobbyMgr::acceptClient()
 
 void LobbyMgr::disconnect(int p_id)
 {
+    // 워커 스레드에서만 부른다.
+    //  1) 처음 부르면: 소켓을 닫고 CLOSING. 걸려 있던 수신은 실패로 끝나며 다시 여기로 온다.
+    //  2) 걸려 있는 수신이 없으면 (또는 그 마지막 통지가 오면): FREE 로 돌려 새 접속자가 쓸 수 있게 한다.
+    Player &pl = arr_player[p_id];
+    PL_STATE previous;
     {
-        lock_guard<mutex> gl{arr_player[p_id].m_slock};
-        if (arr_player[p_id].m_state == PLST_FREE)
+        lock_guard<mutex> gl{pl.m_slock};
+        previous = pl.m_state;
+        if (previous == PLST_FREE)
             return;
-        closesocket(arr_player[p_id].m_socket);
-        arr_player[p_id].m_state = PLST_FREE;
+        if (previous != PLST_CLOSING)
+        {
+            closesocket(pl.m_socket);
+            pl.m_state = PLST_CLOSING;
+        }
+        if (!pl.m_recvPending)
+            pl.m_state = PLST_FREE;
     }
-    for (auto &pl : arr_player)
-    {
-        lock_guard<mutex> gl2{pl.m_slock};
-        if (PLST_INGAME == pl.m_state)
-            cout << "remove: " << pl.id << endl;
-        //send_remove_object(pl.id, p_id);
-    }
+    if (previous != PLST_CLOSING)
+        cout << "player " << p_id << " disconnected" << endl;
 }
 
 void LobbyMgr::display_error(const char *msg, int err_no)
@@ -184,6 +191,7 @@ void LobbyMgr::do_recv(int key)
 
     memset(&arr_player[key].m_recv_over.m_over, 0, sizeof(arr_player[key].m_recv_over.m_over));
     DWORD r_flag = 0;
+    arr_player[key].m_recvPending = true;
     int ret = WSARecv(arr_player[key].m_socket, arr_player[key].m_recv_over.m_wsabuf, buf_count,
                       nullptr, &r_flag, &arr_player[key].m_recv_over.m_over, nullptr);
     if (0 != ret)
@@ -191,21 +199,25 @@ void LobbyMgr::do_recv(int key)
         int err_no = WSAGetLastError();
         if (WSA_IO_PENDING != err_no)
         {
-            display_error("WSARecv : ", WSAGetLastError());
-            cout << "err_no: " << err_no << endl;
+            // 바로 실패하면 완료 통지가 오지 않는다
+            arr_player[key].m_recvPending = false;
+            display_error("WSARecv : ", err_no);
+            disconnect(key);
         }
     }
-
 }
 
 void LobbyMgr::do_send(int p_id, void *p)
 {
+    // 끊긴(또는 끊는 중인) 슬롯에는 보내지 않는다
+    const PL_STATE state = arr_player[p_id].m_state;
+    if (state == PLST_FREE || state == PLST_CLOSING)
+        return;
+
     int p_size = reinterpret_cast<int *>(p)[0];
-    int p_type = reinterpret_cast<int *>(p)[1];
-    //cout << "To client [" << p_id << "] : ";
-    //cout << "Packet [" << p_type << "]\n";
     auto s_over = new EX_OVER;
     s_over->m_op = OP_SEND;
+    s_over->m_csocket = arr_player[p_id].m_socket; // 완료 통지가 올 때 같은 연결인지 확인용
     memset(&s_over->m_over, 0, sizeof(s_over->m_over));
     memcpy(s_over->m_packetbuf, p, p_size);
     s_over->m_wsabuf[0].buf = reinterpret_cast<CHAR *>(s_over->m_packetbuf);
@@ -217,7 +229,9 @@ void LobbyMgr::do_send(int p_id, void *p)
         int err_no = WSAGetLastError();
         if (WSA_IO_PENDING != err_no)
         {
-            display_error("WSASend : ", WSAGetLastError());
+            // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다
+            delete s_over;
+            display_error("WSASend : ", err_no);
             disconnect(p_id);
         }
     }
@@ -277,6 +291,8 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
     switch (arr_player[p_id].m_state)
     {
     case PLST_FREE:
+    case PLST_CLOSING: // 끊는 중인 연결의 남은 패킷은 처리하지 않는다
+    case PLST_END:
         break;
     case PLST_CONNECTED:
     {
@@ -389,9 +405,18 @@ int LobbyMgr::get_new_player_id(SOCKET p_socket)
         lock_guard<mutex> lg{arr_player[i].m_slock};
         if (PLST_FREE == arr_player[i].m_state)
         {
-            arr_player[i].m_state = PLST_CONNECTED;
-            arr_player[i].m_socket = p_socket;
-            arr_player[i].name[0] = 0;
+            // 이전 접속자의 값이 남지 않게 연결 단위 상태를 모두 초기화한다
+            Player &pl = arr_player[i];
+            pl.m_state = PLST_CONNECTED;
+            pl.m_socket = p_socket;
+            pl.m_recvPending = false;
+            pl.m_recv_over.m_op = OP_RECV;
+            pl.m_recv_ring.Reset();
+            pl.name[0] = 0;
+            pl.r_id = -1;
+            pl.ready = false;
+            pl.wp_type = WeaponRifle;
+            pl.id = i;
             return i;
         }
     }

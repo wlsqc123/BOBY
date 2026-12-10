@@ -72,7 +72,9 @@ enum STATIC_OBJECT { CHEST, DOOR, LEVER, STONE, MUD, ROCKS };
 
 enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT };
 
-enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_END };
+// 슬롯 상태. CLOSING: 소켓은 닫았지만 걸려 있던 수신의 완료 통지를 아직 받지 못한 상태.
+// 그 통지까지 받아야 FREE 로 돌려서, 이전 연결의 늦은 통지가 새 접속자에게 가지 않게 한다.
+enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END };
 
 enum WALL_TYPE { wall, fence };
 
@@ -115,6 +117,7 @@ struct Player
     SOCKET m_socket;
 
     EX_OVER m_recv_over;                    // 수신용 OVERLAPPED (데이터는 m_recv_ring 에 받음)
+    bool m_recvPending = false;             // WSARecv 를 걸어 두고 완료 통지를 기다리는 중 (워커 스레드만 사용)
     RecvRingBuffer<MAX_BUFFER> m_recv_ring; // 수신 링 버퍼
 
     ////////
