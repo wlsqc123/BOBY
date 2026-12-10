@@ -21,6 +21,17 @@
 
 namespace packettester
 {
+// MSVC 는 fopen 에 C4996 경고를 내므로 fopen_s 를 쓴다
+inline FILE *OpenForWrite(const std::string &path)
+{
+#ifdef _MSC_VER
+    FILE *f = nullptr;
+    return fopen_s(&f, path.c_str(), "w") == 0 ? f : nullptr;
+#else
+    return std::fopen(path.c_str(), "w");
+#endif
+}
+
 struct Entry
 {
     unsigned long long id = 0;     // 기록 순서
@@ -532,7 +543,7 @@ public:
     bool OpenFile(const std::string &path, bool record_hex = true)
     {
         CloseFile();
-        file_ = std::fopen(path.c_str(), "w");
+        file_ = OpenForWrite(path);
         if (!file_)
             return false;
         path_ = path;
@@ -553,7 +564,7 @@ public:
     // 지금 목록(보이는 것)을 파일 하나에 저장
     bool SaveVisible(const std::string &path) const
     {
-        FILE *f = std::fopen(path.c_str(), "w");
+        FILE *f = OpenForWrite(path);
         if (!f)
             return false;
         for (const auto &e : entries_)
