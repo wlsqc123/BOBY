@@ -1,7 +1,6 @@
 name: Build
 
 # 서버, 3D 클라이언트(Veles), 2D 테스트 클라이언트를 실제 MSVC 로 빌드하고,
-# (Veles/source 는 include/ 폴더가 없는 소스 사본이라 빌드 대상에서 제외)
 # 공용 코드(Common)와 테스트 클라이언트의 테스트를 Linux 에서 돌린다.
 # 컴파일 오류와 경고는 annotation 으로 남겨서 커밋 / PR 화면에서 바로 볼 수 있다.
 

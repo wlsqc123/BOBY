@@ -7,6 +7,8 @@
 |---|---|
 | `Protocol.h` | 패킷 구조체, 패킷 타입 번호, enum, 상수 |
 | `RecvRingBuffer.h` | TCP 수신용 링 버퍼. `int size` 헤더로 패킷 경계를 나눔 |
+| `GameState.h` | 게임 패킷(시작 / 스냅샷 / 이벤트) ↔ 전체 상태. 서버는 스냅샷을 만들고, 클라이언트는 `GameStateBuilder` 로 합친다 |
+| `GameBalance.h` | 데미지, 이동 속도, 몬스터 감지 범위 같은 게임 수치 |
 | `Map/boby_map.json` | **맵 데이터**: 벽, 난간, 용암, 상자/문/레버, 구역, 몬스터·플레이어 시작 위치, 물리 값 |
 | `Map/map1.raw` | 높이맵 (8비트, 513×513) |
 | `Map/World.h` | 맵 파일 + 높이맵을 한 번에 로드 (`mapdata::World`), 맵 파일 찾기 |
@@ -27,7 +29,6 @@
 | 3D 클라이언트 `Veles` | `ServerMgr.h` | `SharedMap.h` → 벽 그리기(`Shader.cpp`), 지형·용암·구역(`SceneGame.cpp`) |
 | 2D 테스트 클라이언트 `Server/TestClient2D` | `ProtocolShim.h` | `MapView.h`: 지형 이미지, 벽, 용암 그리기 |
 
-`Veles/source` 는 `Veles` 의 오래된 사본이라 갱신하지 않았습니다 (원래부터 빌드되지 않음).
 
 ## 맵 파일 (`Map/boby_map.json`)
 
