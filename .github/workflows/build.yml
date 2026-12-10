@@ -21,6 +21,20 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
+      # DB 통합 테스트를 준비하기 위해 러너에 있는 DB 서버와 ODBC 드라이버를 확인한다 (실패해도 빌드에 영향 없음)
+      - name: Probe database tools
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $drivers = (Get-OdbcDriver -Platform '64-bit' | Select-Object -ExpandProperty Name) -join '; '
+          Write-Output "::notice title=Probe ODBC drivers::$drivers"
+          $localdb = (& sqllocaldb info 2>&1 | Out-String).Trim() -replace "`r?`n", '; '
+          Write-Output "::notice title=Probe sqllocaldb::$localdb"
+          $svc = (Get-Service | Where-Object { $_.Name -match 'sql|mysql|postgres' } | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join '; '
+          Write-Output "::notice title=Probe DB services::$svc"
+          $tools = (@('sqlcmd', 'mysql', 'psql', 'sqllocaldb') | ForEach-Object { $c = Get-Command $_ -ErrorAction SilentlyContinue; if ($c) { "$_=$($c.Source)" } else { "$_=missing" } }) -join '; '
+          Write-Output "::notice title=Probe DB tools::$tools"
+
       - name: Summary header
         shell: pwsh
         run: |
