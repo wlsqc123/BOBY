@@ -103,6 +103,8 @@ jobs:
             else { Write-Output "::warning title=Package::$pattern not found under $from" }
           }
           Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Release' "$pkg/server"
+          # 심볼: VS 프로파일러 / 크래시 덤프에서 함수 이름이 보이게 (exe 와 같은 폴더)
+          Copy-Built 'TCPServer.pdb' 'Server/NEW_IOCP/x64/Release' "$pkg/server"
           Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Debug' "$pkg/server-debug"
           # 서버, 2D 클라이언트가 같이 읽는 맵 (실행 파일 기준 ../Map/ 에서 찾음)
           Copy-Item 'Common/Map/boby_map.json', 'Common/Map/map1.raw' "$pkg/Map"

@@ -343,6 +343,8 @@ struct ServerRow
     long long unixMs = 0;
     int users = 0;
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
+    bool hasPhases = false;
+    double phases[dash::kPhases] = {}; // 틱 한 번의 구간별 평균 ms (서버 CSV 의 ph_* 열)
 };
 
 // 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
@@ -394,6 +396,12 @@ public:
             r.pending = std::atof(c[12].c_str());
             if (c.size() > 21)
                 r.ticks = std::atof(c[21].c_str());
+            if (c.size() >= 22 + static_cast<size_t>(dash::kPhases))
+            {
+                r.hasPhases = true;
+                for (int i = 0; i < dash::kPhases; ++i)
+                    r.phases[i] = std::atof(c[22 + static_cast<size_t>(i)].c_str());
+            }
             rows.push_back(r);
         }
     }
@@ -414,6 +422,8 @@ struct StepResult
     bool hasServer = false;
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
     double overrunPercent = 0;
+    bool hasPhases = false;
+    double phases[dash::kPhases] = {};
     std::string broken; // 넘은 기준 (비어 있으면 통과)
 };
 
@@ -451,11 +461,19 @@ StepResult Collect(int step)
 void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
 {
     int n = 0;
+    double phase_ticks = 0;
     for (const auto &row : rows)
     {
         if (row.unixMs < r.fromUnixMs || row.unixMs > r.toUnixMs + 500)
             continue;
         ++n;
+        if (row.hasPhases)
+        {
+            r.hasPhases = true;
+            for (int i = 0; i < dash::kPhases; ++i)
+                r.phases[i] += row.phases[i] * row.ticks; // 틱 수로 가중 평균
+            phase_ticks += row.ticks;
+        }
         r.tickAvg += row.tickAvg;
         r.tickP99 = (std::max)(r.tickP99, row.tickP99);
         r.tickMax = (std::max)(r.tickMax, row.tickMax);
@@ -467,6 +485,8 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
     if (n == 0)
         return;
     r.hasServer = true;
+    for (int i = 0; i < dash::kPhases && phase_ticks > 0; ++i)
+        r.phases[i] /= phase_ticks;
     r.overrunPercent = r.ticks > 0 ? 100.0 * r.overruns / r.ticks : 0.0;
     r.tickAvg /= n;
     r.kbOut /= n;
@@ -580,6 +600,9 @@ dash::Step ToDash(const StepResult &r)
     s.tickMax = r.tickMax;
     s.overrunPct = r.overrunPercent;
     s.kbOut = r.kbOut;
+    s.hasPhases = r.hasPhases;
+    for (int i = 0; i < dash::kPhases; ++i)
+        s.phases[i] = r.phases[i];
     s.verdict = r.broken;
     return s;
 }
@@ -788,6 +811,9 @@ int main(int argc, char **argv)
                 p.overrunPct = r.ticks > 0 ? 100.0 * r.overruns / r.ticks : 0.0;
                 p.kbOut = r.kbOut;
                 p.serverUsers = r.users;
+                p.hasPhases = r.hasPhases;
+                for (int i = 0; i < dash::kPhases; ++i)
+                    p.phases[i] = r.phases[i];
             }
         }
         board.AddPoint(p);
@@ -916,6 +942,15 @@ int main(int argc, char **argv)
         std::printf("%s\n", TableRow(r).c_str());
     if (stress)
         std::printf("stopped: %s\n", stop_reason.c_str());
+    for (const auto &r : results) // 서버 틱 구간별 (CI 로그에서도 보이게)
+    {
+        if (!r.hasPhases)
+            continue;
+        std::printf("[phases] %d clients:", r.target);
+        for (int i = 0; i < dash::kPhases; ++i)
+            std::printf(" %s %.3f%s", dash::kPhaseNames[i], r.phases[i], i + 1 < dash::kPhases ? "," : "");
+        std::printf(" | tick avg %.3f ms\n", r.tickAvg);
+    }
     if (!g_cfg.report.empty())
     {
         if (FILE *f = OpenWrite(g_cfg.report))
@@ -931,6 +966,29 @@ int main(int argc, char **argv)
                          g_cfg.minSnapshotRate, g_cfg.maxGapP99, g_cfg.maxLatencyP99, g_cfg.maxOverrunPercent);
             if (stress)
                 std::fprintf(f, "\nStopped: %s.\n", stop_reason.c_str());
+            if (std::any_of(results.begin(), results.end(), [](const StepResult &r) { return r.hasPhases; }))
+            {
+                std::fprintf(f, "\n#### Server tick by part (average ms per tick per tick thread)\n\n| clients |");
+                for (int i = 0; i < dash::kPhases; ++i)
+                    std::fprintf(f, " %s |", dash::kPhaseNames[i]);
+                std::fprintf(f, " sum | tick avg |\n|---|");
+                for (int i = 0; i < dash::kPhases + 2; ++i)
+                    std::fprintf(f, "---|");
+                std::fprintf(f, "\n");
+                for (const auto &r : results)
+                {
+                    if (!r.hasPhases)
+                        continue;
+                    double sum = 0;
+                    std::fprintf(f, "| %d |", r.target);
+                    for (int i = 0; i < dash::kPhases; ++i)
+                    {
+                        sum += r.phases[i];
+                        std::fprintf(f, " %.3f |", r.phases[i]);
+                    }
+                    std::fprintf(f, " %.3f | %.3f |\n", sum, r.tickAvg);
+                }
+            }
             std::fclose(f);
         }
     }

@@ -377,6 +377,12 @@ void LobbyMgr::do_recv(int key)
     }
 }
 
+namespace
+{
+// do_send 안의 WSASend 호출 시간 (틱 스레드가 자기 것만 읽는다. 워커 스레드의 값은 쓰이지 않는다)
+thread_local double t_wsaSendMs = 0;
+} // namespace
+
 void LobbyMgr::do_send(int p_id, void *p)
 {
     // 워커 스레드(로비)와 AI 스레드(게임 패킷)가 모두 부른다. 상태 확인과 WSASend 를 플레이어 락 안에서 해서
@@ -396,8 +402,10 @@ void LobbyMgr::do_send(int p_id, void *p)
     s_over->m_wsabuf[0].buf = reinterpret_cast<CHAR *>(s_over->m_packetbuf);
     s_over->m_wsabuf[0].len = p_size;
     ++g_stats.sendsPending; // 완료 통지(OP_SEND)에서 줄인다. 통지가 먼저 와도 음수가 되지 않게 보내기 전에 올린다
+    const auto wsa_start = chrono::steady_clock::now();
     int ret = WSASend(arr_player[p_id].m_socket, s_over->m_wsabuf, 1,
                       nullptr, 0, &s_over->m_over, nullptr);
+    t_wsaSendMs += chrono::duration<double, std::milli>(chrono::steady_clock::now() - wsa_start).count();
     if (0 == ret || WSA_IO_PENDING == WSAGetLastError())
     {
         ++g_stats.packetsOut;
@@ -708,19 +716,27 @@ void LobbyMgr::Update(int thread_index, int thread_count)
     {
         const auto tick_start = chrono::steady_clock::now();
         int running = 0;
+        TickPhases phases;
+        double send_ms = 0;
+        t_wsaSendMs = 0;
         for (int r = thread_index; r < MAX_ROOM; r += thread_count)
         {
             GameMgr &game = arr_game[r];
             if (!game.isRunning)
                 continue;
             ++running;
-            for (auto &packet : game.Tick())
+            const std::vector<GameMgr::Outgoing> packets = game.Tick(&phases);
+            const auto send_start = chrono::steady_clock::now();
+            for (auto &packet : packets)
                 do_send(packet.playerId, packet.bytes.data());
+            send_ms += chrono::duration<double, std::milli>(chrono::steady_clock::now() - send_start).count();
         }
+        phases.wsaSend = t_wsaSendMs;
+        phases.sendPrep = (std::max)(0.0, send_ms - t_wsaSendMs);
         // 계측: 이 스레드 몫의 방을 한 번 도는 데 걸린 시간 (게임 로직 + 패킷 생성 + WSASend). 16.7ms 를 넘으면 틱이 밀린다.
         g_stats.RecordTick(thread_index,
                            chrono::duration<double, std::milli>(chrono::steady_clock::now() - tick_start).count(),
-                           running);
+                           running, phases);
         if (thread_index == 0)
         {
             check_login_timeouts();

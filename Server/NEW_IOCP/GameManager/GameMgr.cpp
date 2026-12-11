@@ -567,8 +567,20 @@ void GameMgr::Update()
     UpdateLocked();
 }
 
-void GameMgr::UpdateLocked()
+namespace
 {
+double MsSince(chrono::steady_clock::time_point &from)
+{
+    const auto now = chrono::steady_clock::now();
+    const double ms = chrono::duration<double, std::milli>(now - from).count();
+    from = now;
+    return ms;
+}
+} // namespace
+
+void GameMgr::UpdateLocked(TickPhases *phases)
+{
+    auto mark = chrono::steady_clock::now();
     const mapdata::PhysicsConfig &physics = world_->data.physics;
     const auto now = chrono::system_clock::now();
     // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
@@ -639,6 +651,8 @@ void GameMgr::UpdateLocked()
 
         npc_[n_id].PrevPos = npc_[n_id].CurPos;
     }
+    if (phases)
+        phases->monsters += MsSince(mark);
 
     for (auto &ra : rangeAttacks_)
     {
@@ -730,6 +744,8 @@ void GameMgr::UpdateLocked()
     }
 
     currentUpdateTime = chrono::system_clock::now();
+    if (phases)
+        phases->projectiles += MsSince(mark);
 }
 
 
@@ -1746,15 +1762,21 @@ void GameMgr::QueueChangesAndSnapshot()
                                       active(stoneAttacks_, NUM_STONES))});
 }
 
-std::vector<GameMgr::Outgoing> GameMgr::Tick()
+std::vector<GameMgr::Outgoing> GameMgr::Tick(TickPhases *phases)
 {
     std::vector<Outgoing> out;
+    auto mark = chrono::steady_clock::now();
     std::lock_guard<std::mutex> room_lock(roomLock_);
+    if (phases)
+        phases->lockWait += MsSince(mark);
     if (!isRunning)
         return out;
-    UpdateLocked();
+    UpdateLocked(phases);
+    mark = chrono::steady_clock::now();
     if (++tickCount_ % 2 == 0) // 로직 60Hz, 스냅샷 30Hz
         QueueChangesAndSnapshot();
+    if (phases)
+        phases->snapshot += MsSince(mark);
 
     // 받을 사람을 지금 정한다 (나간 플레이어의 슬롯은 새 접속자가 받았을 수 있으므로 건너뜀)
     for (auto &q : outbox_)
@@ -1767,6 +1789,8 @@ std::vector<GameMgr::Outgoing> GameMgr::Tick()
         }
     }
     outbox_.clear();
+    if (phases)
+        phases->fanout += MsSince(mark);
     return out;
 }
 

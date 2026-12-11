@@ -65,7 +65,7 @@ private:
     net_player NetPlayer(int slot) const;
     void QueueGameStart();
     void QueueChangesAndSnapshot();
-    void UpdateLocked();
+    void UpdateLocked(TickPhases *phases = nullptr);
 
     // 이 방에 남아 있는 플레이어 (arr_player 전체가 아니라 방 안만 돌기 위해)
     std::vector<std::reference_wrapper<Player>> RoomPlayers() const;
@@ -117,7 +117,7 @@ public:
         int playerId;
         std::vector<unsigned char> bytes;
     };
-    std::vector<Outgoing> Tick();
+    std::vector<Outgoing> Tick(TickPhases *phases = nullptr); // phases: 구간별 시간을 더한다 (계측)
     void Update(); // 게임 로직 한 틱 (테스트용, Tick 이 안에서 부른다)
     void TracePlayer(int n_id);
     void AttackPlayer(int n_id);

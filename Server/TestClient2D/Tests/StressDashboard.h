@@ -17,6 +17,11 @@
 
 namespace dash
 {
+// 서버 틱 구간 (TCPServer CSV 의 ph_* 열과 같은 순서)
+constexpr int kPhases = 7;
+static const char *const kPhaseNames[kPhases] = {"lock wait", "monsters", "projectiles", "snapshot",
+                                                 "fanout",    "send prep", "WSASend"};
+
 // 1초마다 한 점
 struct Point
 {
@@ -30,6 +35,8 @@ struct Point
     bool hasServer = false;
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overrunPct = 0, kbOut = 0;
     int serverUsers = 0;
+    bool hasPhases = false;
+    double phases[kPhases] = {};
 };
 
 // 끝난 단계 하나 (표와 확장성 그래프)
@@ -39,6 +46,8 @@ struct Step
     double rateAvg = 0, rateMin = 0, gap99 = 0, lat50 = 0, lat99 = 0, loop99 = 0;
     bool hasServer = false;
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overrunPct = 0, kbOut = 0;
+    bool hasPhases = false;
+    double phases[kPhases] = {};
     std::string verdict; // 비어 있으면 통과
 };
 
@@ -112,7 +121,7 @@ public:
                  Num(p.snapRate) + "," + Num(p.kbIn) + "," + Num(p.lat50) + "," + Num(p.lat99) + "," + Num(p.gap99) +
                  "," + Num(p.botLoop99) + "," + (p.hasServer ? "1" : "0") + "," + Num(p.tickAvg) + "," +
                  Num(p.tickP99) + "," + Num(p.tickMax) + "," + Num(p.overrunPct) + "," + Num(p.kbOut) + "," +
-                 std::to_string(p.serverUsers) + "]";
+                 std::to_string(p.serverUsers) + "," + Phases(p.hasPhases, p.phases) + "]";
         }
         j += "],\"steps\":[";
         for (size_t i = 0; i < steps_.size(); ++i)
@@ -126,11 +135,22 @@ public:
                  ",\"lat99\":" + Num(s.lat99) + ",\"loop99\":" + Num(s.loop99) +
                  ",\"hasServer\":" + (s.hasServer ? "true" : "false") + ",\"tickAvg\":" + Num(s.tickAvg) +
                  ",\"tickP99\":" + Num(s.tickP99) + ",\"tickMax\":" + Num(s.tickMax) +
-                 ",\"overrunPct\":" + Num(s.overrunPct) + ",\"kbOut\":" + Num(s.kbOut) + ",\"verdict\":\"" +
+                 ",\"overrunPct\":" + Num(s.overrunPct) + ",\"kbOut\":" + Num(s.kbOut) +
+                 ",\"phases\":" + Phases(s.hasPhases, s.phases) + ",\"verdict\":\"" +
                  Esc(s.verdict) + "\"}";
         }
         j += "]}";
         return j;
+    }
+
+    static std::string Phases(bool has, const double *v)
+    {
+        if (!has)
+            return "null";
+        std::string j = "[";
+        for (int i = 0; i < kPhases; ++i)
+            j += (i ? "," : "") + Num(v[i]);
+        return j + "]";
     }
 
     // 데이터를 넣은 HTML (파일로 저장, 서버 없이 열림)
@@ -220,8 +240,8 @@ private:
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stress test</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--dim:#6b7383;--line:#e3e6eb;--a:#2f6fdf;--b:#e0662e;--c:#2a9d6f;--d:#8a5cd6;--bad:#d23b3b;--ok:#2a9d6f}
-@media (prefers-color-scheme:dark){:root{--bg:#14171d;--card:#1c2028;--fg:#e6e9ef;--dim:#9aa3b2;--line:#2c323d;--a:#6ea2ff;--b:#ff9a62;--c:#4fd19c;--d:#b591ff;--bad:#ff6b6b;--ok:#4fd19c}}
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--dim:#6b7383;--line:#e3e6eb;--a:#2f6fdf;--b:#e0662e;--c:#2a9d6f;--d:#8a5cd6;--e:#c9a227;--f:#d0508f;--g:#5a6578;--bad:#d23b3b;--ok:#2a9d6f}
+@media (prefers-color-scheme:dark){:root{--bg:#14171d;--card:#1c2028;--fg:#e6e9ef;--dim:#9aa3b2;--line:#2c323d;--a:#6ea2ff;--b:#ff9a62;--c:#4fd19c;--d:#b591ff;--e:#e8c85a;--f:#f27fb5;--g:#9aa3b2;--bad:#ff6b6b;--ok:#4fd19c}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif}
 header{padding:20px 16px 8px;max-width:1200px;margin:0 auto}h1{font-size:20px;margin:0 0 4px}
 .sub{color:var(--dim)}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;max-width:1200px;margin:12px auto;padding:0 16px}
@@ -245,6 +265,8 @@ th{color:var(--dim);font-weight:500}td.l,th.l{text-align:left;white-space:normal
 </div>
 <div class="grid">
 <div class="chart"><h2>확장성: 인원별 서버 틱 p99 · 입력 지연 p99 (단계마다)</h2><canvas id="g-scale"></canvas><div class="legend" id="l-scale"></div></div>
+<div class="chart"><h2>서버 틱 구간별 (ms, 틱 한 번 평균, 단계마다)</h2><canvas id="g-pstep"></canvas><div class="legend" id="l-pstep"></div></div>
+<div class="chart"><h2>서버 틱 구간별 (ms, 1초마다)</h2><canvas id="g-ptime"></canvas><div class="legend" id="l-ptime"></div></div>
 <div class="chart"><h2>클라이언트 수</h2><canvas id="g-clients"></canvas><div class="legend" id="l-clients"></div></div>
 <div class="chart"><h2>서버 틱 (ms, 예산 16.7)</h2><canvas id="g-tick"></canvas><div class="legend" id="l-tick"></div></div>
 <div class="chart"><h2>클라이언트 하나가 받은 스냅샷 / 초 (서버는 30)</h2><canvas id="g-snap"></canvas><div class="legend" id="l-snap"></div></div>
@@ -274,6 +296,23 @@ function chart(id,series,opt){
   if(opt.dots)s.data.forEach(p=>{if(p[1]!=null&&p[1]>=0){g.beginPath();g.arc(X(p[0]),Y(p[1]),3,0,7);g.fill();}});});
  document.getElementById('l'+id.slice(1)).innerHTML=series.map(s=>'<span><i style="background:'+css(s.color)+'"></i>'+s.name+'</span>').join('')+(opt.lines||[]).map(l=>'<span><i style="background:'+css('--bad')+'"></i>'+l.name+'</span>').join('');
 }
+const PH=['방 락 대기','몬스터','투사체 등','스냅샷','받는 사람 나누기','송신 준비','WSASend'],PC=['--g','--b','--e','--c','--d','--a','--f'];
+function stack(id,rows,xfmt){
+ const cv=document.getElementById(id),dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+ cv.width=W*dpr;cv.height=H*dpr;const g=cv.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,W,H);
+ const L=44,R=10,T=8,B=22,pw=W-L-R,ph=H-T-B;
+ const tot=rows.map(r=>r[1].reduce((a,b)=>a+b,0)),y1=Math.max(0.01,...tot)*1.1;
+ const xs=rows.map(r=>r[0]),pad=xs.length>1?(Math.max(...xs)-Math.min(...xs))/(xs.length-1)/2:1,x0=xs.length?Math.min(...xs)-pad:0,x1=xs.length?Math.max(...xs)+pad:1;
+ const X=x=>L+(x1>x0?(x-x0)/(x1-x0):0.5)*pw,Y=y=>T+ph-(y/y1)*ph;
+ g.strokeStyle=css('--line');g.fillStyle=css('--dim');g.font='11px system-ui';g.lineWidth=1;
+ for(let i=0;i<=4;i++){const y=y1*i/4,py=Y(y);g.beginPath();g.moveTo(L,py);g.lineTo(W-R,py);g.stroke();g.fillText(y>=10?y.toFixed(1):y.toFixed(2),4,py+4);}
+ for(let i=0;i<=5;i++){const x=x0+(x1-x0)*i/5;g.fillText(xfmt(x),X(x)-10,H-6);}
+ if(rows.length){
+  const bw=Math.max(2,Math.min(40,pw/rows.length*0.7));
+  rows.forEach(r=>{let acc=0;r[1].forEach((v,i)=>{const yb=Y(acc),yt=Y(acc+v);g.fillStyle=css(PC[i]);g.fillRect(X(r[0])-bw/2,yt,bw,Math.max(0,yb-yt));acc+=v;});});
+ }
+ document.getElementById('l'+id.slice(1)).innerHTML=PH.map((n,i)=>'<span><i style="background:'+css(PC[i])+'"></i>'+n+'</span>').join('');
+}
 function render(d){
  document.getElementById('title').textContent=d.title;document.getElementById('phase').textContent=d.phase;
  const P=d.points,last=P[P.length-1]||{};const col=i=>P.map(p=>[p[0],p[i]]);
@@ -291,6 +330,8 @@ function render(d){
  chart('g-kb',[{name:'봇이 받은 양',color:'--c',data:col(7)},{name:'서버가 보낸 양',color:'--d',data:srv.map(p=>[p[0],p[17]])}],{xfmt:x=>x.toFixed(0)+'s'});
  chart('g-bot',[{name:'봇 루프 p99',color:'--d',data:col(11)}],{lines:[{y:5,name:'5 ms'}],xfmt:x=>x.toFixed(0)+'s'});
  const S=d.steps;
+ stack('g-pstep',S.filter(s=>s.phases).map(s=>[s.target,s.phases]),x=>x.toFixed(0)+'명');
+ stack('g-ptime',P.filter(p=>p[19]).map(p=>[p[0],p[19]]),x=>x.toFixed(0)+'s');
  chart('g-scale',[{name:'서버 틱 p99',color:'--b',data:S.filter(s=>s.hasServer).map(s=>[s.target,s.tickP99])},{name:'입력 지연 p99 / 10',color:'--a',data:S.map(s=>[s.target,s.lat99/10])}],{dots:true,lines:[{y:16.7,name:'틱 예산'}],xfmt:x=>x.toFixed(0)+'명'});
  let h='<tr><th>인원</th><th>게임 중</th><th>끊김</th><th>스냅샷/s 평균 (최저)</th><th>간격 p99</th><th>지연 p50 / p99</th><th>서버 틱 평균 / p99 / 최대</th><th>예산 초과 틱</th><th>서버 송신 KB/s</th><th>봇 루프 p99</th><th class="l">판정</th></tr>';
  S.forEach(s=>{h+='<tr><td>'+s.target+'</td><td>'+s.reached+'</td><td>'+s.dropped+'</td><td>'+s.rateAvg.toFixed(1)+' ('+s.rateMin.toFixed(1)+')</td><td>'+s.gap99.toFixed(0)+'</td><td>'+s.lat50.toFixed(0)+' / '+s.lat99.toFixed(0)+'</td><td>'+(s.hasServer?s.tickAvg.toFixed(2)+' / '+s.tickP99.toFixed(2)+' / '+s.tickMax.toFixed(2):'-')+'</td><td>'+(s.hasServer?s.overrunPct.toFixed(2)+'%':'-')+'</td><td>'+(s.hasServer?s.kbOut.toFixed(0):'-')+'</td><td'+(s.loop99>5?' class="bad"':'')+'>'+s.loop99.toFixed(1)+'</td><td class="l '+(s.verdict?'bad':'ok')+'">'+(s.verdict||'ok')+'</td></tr>';});

@@ -69,6 +69,28 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    그때는 접속 거부로 멈춥니다. 늘리려면 관리자 명령 프롬프트에서:
      netsh int ipv4 set dynamicport tcp start=10000 num=55000
 
+서버 틱 구간별 시간 (프로파일러 없이)
+-------------------------------------
+- TCPServer --stats 의 CSV 와 [stats] 줄에 틱 한 번을 구간으로 나눈 평균 시간이 나옵니다:
+  방 락 대기, 몬스터, 투사체 등, 스냅샷, 받는 사람 나누기, 송신 준비(락/할당/복사), WSASend.
+- LoadTest --server-stats 로 돌리면 대시보드에 구간별 막대 그래프(단계마다, 1초마다)가 나오고
+  --report 표 아래에 단계별 구간 표가 붙습니다. 인원이 늘 때 어느 구간이 커지는지 바로 보입니다.
+
+Visual Studio 프로파일러로 서버 보기 (함수 단위)
+-----------------------------------------------
+server 폴더에 TCPServer.pdb (심볼) 가 같이 들어 있어서 함수 이름이 보입니다.
+1. 서버 실행:  server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-users 20000
+2. 부하:       testclient\LoadTest.exe --step 200 --step-seconds 60 --max 2000 --server-stats ..\server\server.csv
+   (단계를 길게 잡아 원하는 인원에서 오래 머물게 합니다. 예: 1,600~2,000명)
+3. Visual Studio: 디버그 > 성능 프로파일러 (Alt+F2) > 대상 변경 > 실행 중인 프로세스 > TCPServer.exe
+   > "CPU 사용량" 체크 > 시작. 원하는 인원에서 30초 정도 기록한 뒤 "컬렉션 중지".
+   - 프로젝트 없이 VS 만 열어도 됩니다 (파일 > 열기 없이 바로 성능 프로파일러).
+4. 결과 화면에서 "상위 함수" 와 "호출 트리" (TCPServer.exe > 틱 스레드 > LobbyMgr::Update) 를 봅니다.
+   - 자체 CPU(Self) 가 큰 함수가 실제로 시간을 쓰는 곳, 총 CPU(Total) 는 그 아래 호출까지 포함.
+   - 락 대기와 WSASend 의 커널 시간은 CPU 샘플링에 잘 안 잡힙니다: 위의 구간별 시간과 함께 보세요.
+     (대기까지 보려면 성능 프로파일러의 "동시성" 또는 Windows Performance Recorder)
+5. 상위 함수 목록이나 호출 트리를 캡처해 두면 최적화 전후 비교에 씁니다.
+
 게임 중 패킷 흐름
 -----------------
 - 게임 시작 때 한 번 SC_GAME_START (내 번호, 몬스터와 오브젝트의 처음 상태)

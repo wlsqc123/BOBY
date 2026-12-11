@@ -18,6 +18,29 @@
 #include <share.h>
 #endif
 
+// 틱 한 번을 구간별로 나눈 시간 (ms). 서로 겹치지 않고, 합하면 틱 시간과 거의 같다.
+// 프로파일러 없이도 인원이 늘 때 어느 구간이 커지는지 1초마다 CSV 와 대시보드에서 볼 수 있게 한다.
+struct TickPhases
+{
+    double lockWait = 0;    // 방 락을 잡기까지 기다린 시간 (워커 스레드가 패킷을 처리하는 중이면 기다린다)
+    double monsters = 0;    // 몬스터 AI (감지, 추적, 길찾기, 공격) + 중력
+    double projectiles = 0; // 원거리 공격, 낙석, 그 밖의 방 상태
+    double snapshot = 0;    // 바뀐 오브젝트 확인 + 스냅샷 만들기
+    double fanout = 0;      // 보낼 패킷을 받을 사람마다 나누기
+    double sendPrep = 0;    // do_send 에서 WSASend 를 뺀 나머지 (플레이어 락, 송신 버퍼 할당, 복사)
+    double wsaSend = 0;     // WSASend 호출 자체 (커널)
+
+    static constexpr int kCount = 7;
+    double &operator[](int i) { return (&lockWait)[i]; }
+    double operator[](int i) const { return (&lockWait)[i]; }
+    TickPhases &operator+=(const TickPhases &o)
+    {
+        for (int i = 0; i < kCount; ++i)
+            (*this)[i] += o[i];
+        return *this;
+    }
+};
+
 class ServerStats
 {
 public:
@@ -35,10 +58,11 @@ public:
 
     // 틱 스레드: 자기 몫의 방을 한 번 도는 데 걸린 시간. 틱 스레드가 여러 개면 모두 여기에 모인다
     // (예산은 스레드마다 16.7ms 이므로 p99 / 최대가 곧 가장 바쁜 스레드의 값이다)
-    void RecordTick(int thread_index, double ms, int running_rooms)
+    void RecordTick(int thread_index, double ms, int running_rooms, const TickPhases &phases = TickPhases())
     {
         std::lock_guard<std::mutex> lg(tickLock_);
         tickMs_.push_back(ms);
+        phaseSum_ += phases;
         if (thread_index >= 0 && thread_index < kMaxTickThreads)
             roomsByThread_[thread_index] = running_rooms;
     }
@@ -84,6 +108,9 @@ public:
                 s.rooms += r;
             Summarize(tickMs_, s);
             tickMs_.clear();
+            for (int i = 0; i < TickPhases::kCount; ++i)
+                s.phases[i] = s.ticks > 0 ? phaseSum_[i] / s.ticks : 0.0; // 틱 한 번 평균
+            phaseSum_ = TickPhases();
         }
         s.packetsIn = Rate(packetsIn, prevPacketsIn_, secs);
         s.kbIn = Rate(bytesIn, prevBytesIn_, secs) / 1024.0;
@@ -99,6 +126,7 @@ public:
         worst_.tickMax = (std::max)(worst_.tickMax, s.tickMax);
         worst_.tickP99 = (std::max)(worst_.tickP99, s.tickP99);
         worst_.overruns += s.overruns;
+        reportPhases_ += s.phases;
         if (++secondsSinceReport_ >= reportSeconds)
         {
             std::printf("[stats] t=%.0fs users %d rooms %d (%d tick threads) | tick avg %.2f ms, p99 %.2f, max %.2f (worst p99 %.2f, "
@@ -111,6 +139,13 @@ public:
                         accepts.load(), disconnects.load(), rejectedFull.load(), s.db.kind, s.db.queued, s.dbDonePerSec,
                         s.db.latencyP99, s.db.latencyMax, s.db.failed, s.db.dropped, floodKicks.load(),
                         loginTimeouts.load(), ipRejected.load());
+            const double n = secondsSinceReport_ > 0 ? secondsSinceReport_ : 1;
+            std::printf("[stats] tick parts avg ms: lock %.3f, monsters %.3f, projectiles %.3f, snapshot %.3f, fanout %.3f, "
+                        "send %.3f + WSASend %.3f\n",
+                        reportPhases_.lockWait / n, reportPhases_.monsters / n, reportPhases_.projectiles / n,
+                        reportPhases_.snapshot / n, reportPhases_.fanout / n, reportPhases_.sendPrep / n,
+                        reportPhases_.wsaSend / n);
+            reportPhases_ = TickPhases();
             std::fflush(stdout);
             secondsSinceReport_ = 0;
             worst_ = Snapshot();
@@ -131,6 +166,7 @@ private:
         long long pending = 0;
         DbSample db;
         double dbDonePerSec = 0;
+        TickPhases phases; // 틱 한 번 평균
     };
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
@@ -176,7 +212,8 @@ private:
         }
         std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
-                           "db_failed,db_dropped,ticks\n");
+                           "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
+                           "ph_send_ms,ph_wsasend_ms\n");
         std::fflush(csv_);
     }
 
@@ -188,18 +225,21 @@ private:
         const long long unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
-        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld\n",
+        std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
+                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
-                     s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks);
+                     s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks, s.phases.lockWait, s.phases.monsters,
+                     s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend);
         std::fflush(csv_);
     }
 
     static constexpr int kMaxTickThreads = 64;
     std::mutex tickLock_;
     std::vector<double> tickMs_;
+    TickPhases phaseSum_, reportPhases_;
     int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;
     std::chrono::steady_clock::time_point start_, lastSecond_;
