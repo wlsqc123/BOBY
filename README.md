@@ -86,10 +86,12 @@ testclient\TestClient2D.exe
 
 :: 부하 / 스트레스 테스트
 testclient\LoadTest.exe --clients 400 --duration 60
-testclient\LoadTest.exe --step 200 --max 2000 --server-stats ..\server\server.csv
+:: 스트레스: 상한 없이 200명씩 늘리며 http://localhost:8080 에 실시간 그래프, 끝나면 stress-report.html
+server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-users 20000
+testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 ```
 
-주요 서버 옵션: `--tick-threads N`, `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
+주요 서버 옵션: `--tick-threads N`, `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
 전체 목록과 3D 클라이언트 실행 방법은 `.github/package/README.txt` (zip 안의 README) 에 있습니다.
 
 ### 직접 빌드
@@ -113,7 +115,7 @@ testclient\LoadTest.exe --step 200 --max 2000 --server-stats ..\server\server.cs
 | 크래시 덤프 | 일부러 크래시시켜 덤프와 로그가 남는지 (Release / Debug) |
 | DB 테스트 | 느린 DB 에서도 로그인이 멈추지 않는지, 실제 SQL Server(LocalDB) 저장 → 서버 재시작 후에도 남는지 |
 | AI 플레이 | AI 4명이 게임을 끝까지 클리어, 리더 + 엄호 AI 3명으로도 클리어 |
-| 부하 / 스트레스 | 400명 60초, 200명씩 늘려 2,000명까지 (틱 스레드 1개와 비교). 결과 표는 실행 요약에 |
+| 부하 / 스트레스 | 400명 60초, 200명씩 상한 없이 (틱 스레드 1개는 2,000명까지 비교). 결과 표는 실행 요약, 그래프 HTML 은 아티팩트 |
 | Linux | 링 버퍼(퍼즈), 맵·물리·길찾기, 게임 상태 조립, 세션, DB 스레드, 패킷 로그 단위 테스트 |
 
 ## 폴더

@@ -1,14 +1,19 @@
 // 동접 부하 / 스트레스 테스트: 봇이 실제 서버에 접속해서 로비 -> Ready -> 게임을 진행한다 (Windows / Linux)
 //
 // 고정 부하:   LoadTest --port 9000 --clients 400 --duration 60
-// 스트레스:    LoadTest --port 9000 --step 200 --max 2000 --step-seconds 15 [--server-stats server.csv]
-//                       [--report stress.md] [--keep-going]
+// 스트레스:    LoadTest --port 9000 --step 200 [--max 0] [--step-seconds 15] [--server-stats server.csv]
+//                       [--keep-going] [--dashboard 8080] [--html stress-report.html] [--report stress.md]
 //
 //  - 봇은 초당 --ramp 개씩 접속한다. 서버는 4명씩 방을 채우고, 4명이 모두 Ready 면 게임이 시작된다.
 //  - 게임 중에는 --input-hz 로 입력을 보낸다: 방향을 바꿔 가며 걷고, 4번에 1번 사격.
 //  - 봇은 --threads 개의 스레드에 나눠 담고, 스레드마다 5ms 간격으로 모든 봇의 소켓을 읽는다.
-//  - 스트레스: --step 명씩 늘려 가며 단계마다 --step-seconds 동안 잰다. 기준을 처음 넘는 단계에서 멈춘다
-//    (--keep-going 이면 --max 까지 계속).
+//  - 스트레스: --step 명씩 늘려 가며 단계마다 --step-seconds 동안 잰다.
+//      * --max 0 (기본) 이면 상한 없이 계속 늘린다.
+//      * 기준을 처음 넘는 단계에서 멈춘다. --keep-going 이면 기준을 넘어도 계속 늘리고,
+//        "더 늘려도 의미가 없는" 상태(끊김 / 접속 거부 / 지연 폭증 / 봇 CPU 부족)가 되면 멈춘다.
+//      * Ctrl+C 로 멈춰도 그때까지의 결과를 정리해서 남긴다.
+//  - --dashboard PORT: http://localhost:PORT 에 실시간 그래프 (기본 8080, 0 이면 끄기, Windows 는 브라우저를 연다)
+//  - --html: 끝나면 같은 그래프를 데이터와 함께 HTML 파일로 남긴다 (스트레스 기본 stress-report.html)
 //
 // 단계마다 재는 것:
 //  - 클라이언트별 초당 스냅샷 (서버는 30Hz), 스냅샷 도착 간격, 입력 지연 (입력 번호 inputSeq / lastInputSeq)
@@ -20,11 +25,13 @@
 // 결과는 "SMOKE: PASS/FAIL ..." 줄, "RESULT ..." 줄, 단계별 표(--report 면 마크다운 파일)로 출력한다.
 
 #include "GameSession.h"
+#include "StressDashboard.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -53,12 +60,16 @@ struct Config
     int clients = 400;      // 고정 부하: 봇 수
     int duration = 60;      // 고정 부하: 측정 시간 (초)
     int step = 0;           // 스트레스: 단계마다 늘릴 봇 수 (0 이면 고정 부하)
-    int max = 2000;         // 스트레스: 최대 봇 수
+    int max = 0;            // 스트레스: 최대 봇 수 (0 이면 상한 없음)
     int stepSeconds = 15;   // 스트레스: 단계마다 측정 시간
-    bool keepGoing = false; // 스트레스: 기준을 넘어도 max 까지 계속
+    bool keepGoing = false; // 스트레스: 기준을 넘어도 계속 (의미가 없어질 때까지)
     int ramp = 200;         // 초당 접속 수
-    int threads = 4;
+    int threads = 0;        // 0 이면 CPU 수에 맞춰
     int inputHz = 20;
+    int dashboard = -1;      // -1: 스트레스면 8080, 고정 부하면 끔
+    bool openBrowser = true; // Windows: 대시보드를 브라우저로 연다
+    bool htmlSet = false;
+    std::string html;        // 끝난 뒤 남길 HTML
     std::string csv;         // 초마다 한 줄
     std::string serverStats; // 서버 CSV (TCPServer --stats)
     std::string report;      // 단계별 표 (마크다운)
@@ -69,47 +80,60 @@ struct Config
     double maxOverrunPercent = 1.0; // 16.7ms 를 넘긴 서버 틱의 비율 (%, 서버 CSV 가 있을 때만).
                                     // 1초마다의 p99 최댓값으로 판정하면 한 번의 순간 지연(다른 프로세스 등)에 흔들려서
                                     // 단계 전체에서 예산을 넘긴 틱의 비율로 판정한다
+    // --keep-going 에서도 멈추는 선: 이걸 넘으면 더 늘려도 측정이 의미가 없다
+    double hopelessLatencyP99 = 2000.0; // 입력 지연 p99 (ms)
+    double hopelessBotLoopP99 = 50.0;   // 봇 루프 p99 (ms): 봇 PC 가 먼저 한계
 };
 Config g_cfg;
 
 struct Bot
 {
     std::unique_ptr<GameSession> session;
-    int wave = 0, indexInWave = 0;
-    bool scheduled = false;
+    int wave = 0;
     Clock::time_point connectAt, nextInput;
     bool connected = false, readySent = false, inGame = false, failed = false, dropped = false;
     // 단계 측정: 이 봇이 그 단계에서 받은 스냅샷 수와 구간
     int curStep = -1;
     long long snapsFrom = 0, snapsTo = 0;
     Clock::time_point from, to;
+    long long lastBytes = 0, lastSnaps = 0;
     std::mt19937 rng;
     Vector3 heading{1, 0, 0};
     int tick = 0;
 };
 
-// 스레드마다 모으고 단계가 끝나면 메인이 읽는다 (mutex 로 보호)
-struct StepSamples
+struct Samples
 {
     std::vector<double> latency, gaps, rates, loopMs, timeToGame;
+    void Append(const Samples &o)
+    {
+        latency.insert(latency.end(), o.latency.begin(), o.latency.end());
+        gaps.insert(gaps.end(), o.gaps.begin(), o.gaps.end());
+        rates.insert(rates.end(), o.rates.begin(), o.rates.end());
+        loopMs.insert(loopMs.end(), o.loopMs.begin(), o.loopMs.end());
+        timeToGame.insert(timeToGame.end(), o.timeToGame.begin(), o.timeToGame.end());
+    }
 };
+
+// 스레드마다 모으고 메인이 읽는다 (mutex 로 보호)
 struct ThreadData
 {
-    std::vector<Bot> bots;
     std::mutex m;
-    std::vector<StepSamples> steps;
+    std::vector<Bot> incoming;   // 메인이 만든 새 봇 (스레드가 가져간다)
+    std::vector<Samples> steps;  // 단계별 (메인이 단계를 시작하기 전에 늘린다)
+    Samples second;              // 최근 1초 (메인이 1초마다 비운다)
     std::atomic<long long> iterations{0};
 };
 
 std::vector<std::unique_ptr<ThreadData>> g_threads;
-std::atomic<int> g_wavesActive{0};
-std::atomic<long long> g_waveStartNs[256];
 std::atomic<int> g_step{-1}; // 측정 중인 단계 (-1: 측정 안 함)
 std::atomic<int> g_connected{0}, g_inGame{0}, g_failedConnect{0}, g_dropped{0};
 std::atomic<long long> g_bytesIn{0}, g_snapshots{0}, g_inputs{0};
 std::atomic<bool> g_stop{false};
+volatile std::sig_atomic_t g_interrupted = 0;
 
-long long NowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+void OnInterrupt(int) { g_interrupted = 1; }
+
 long long UnixMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -161,34 +185,35 @@ void FinishStep(Bot &b, ThreadData &td)
     if (b.curStep >= 0 && secs >= 1.0)
     {
         std::lock_guard<std::mutex> lg(td.m);
-        td.steps[static_cast<size_t>(b.curStep)].rates.push_back((b.snapsTo - b.snapsFrom) / secs);
+        if (static_cast<size_t>(b.curStep) < td.steps.size())
+            td.steps[static_cast<size_t>(b.curStep)].rates.push_back((b.snapsTo - b.snapsFrom) / secs);
     }
 }
 
 void RunThread(ThreadData &td)
 {
     const auto input_interval = std::chrono::microseconds(1000000 / (std::max)(1, g_cfg.inputHz));
-    std::vector<long long> last_bytes(td.bots.size(), 0), last_snaps(td.bots.size(), 0);
-    std::vector<double> lat, gaps;
+    std::vector<Bot> bots;
+    std::vector<double> lat, gaps, ttg;
+    std::vector<std::pair<int, double>> ttg_wave;
     while (!g_stop.load())
     {
-        const auto loop_start = Clock::now();
-        const int waves = g_wavesActive.load();
-        const int step = g_step.load();
-        for (size_t i = 0; i < td.bots.size(); ++i)
         {
-            Bot &b = td.bots[i];
-            if (b.failed || b.wave >= waves)
+            std::lock_guard<std::mutex> lg(td.m);
+            if (!td.incoming.empty())
+            {
+                for (auto &b : td.incoming)
+                    bots.push_back(std::move(b));
+                td.incoming.clear();
+            }
+        }
+        const auto loop_start = Clock::now();
+        const int step = g_step.load();
+        for (Bot &b : bots)
+        {
+            if (b.failed)
                 continue;
             const auto now = Clock::now();
-            if (!b.scheduled)
-            {
-                // 이 봇의 단계가 시작됐다: ramp 에 맞춰 접속 시각을 정한다
-                const auto wave_start = Clock::time_point(std::chrono::nanoseconds(g_waveStartNs[b.wave].load()));
-                b.connectAt = wave_start + std::chrono::microseconds(static_cast<long long>(b.indexInWave) * 1000000 /
-                                                                     g_cfg.ramp);
-                b.scheduled = true;
-            }
             if (!b.connected)
             {
                 if (now < b.connectAt)
@@ -224,9 +249,8 @@ void RunThread(ThreadData &td)
                 b.inGame = true;
                 b.nextInput = now;
                 g_inGame.fetch_add(1);
-                std::lock_guard<std::mutex> lg(td.m); // 접속부터 게임 시작까지 (그 봇이 들어온 단계에 기록)
-                td.steps[static_cast<size_t>(b.wave)].timeToGame.push_back(
-                    std::chrono::duration<double>(now - b.connectAt).count());
+                // 접속부터 게임 시작까지 (그 봇이 들어온 단계에 기록)
+                ttg_wave.emplace_back(b.wave, std::chrono::duration<double>(now - b.connectAt).count());
             }
             if (b.inGame && now >= b.nextInput)
             {
@@ -252,39 +276,47 @@ void RunThread(ThreadData &td)
                 b.snapsTo = s.SnapshotsIn();
                 b.to = now;
             }
-            s.measure = b.inGame && step >= 0;
-            if (s.measure)
-            {
-                lat.insert(lat.end(), s.LatencySamples().begin(), s.LatencySamples().end());
-                gaps.insert(gaps.end(), s.SnapshotGaps().begin(), s.SnapshotGaps().end());
-            }
+            s.measure = b.inGame; // 대시보드가 1초마다 보여 주므로 게임 중이면 항상 모은다
+            lat.insert(lat.end(), s.LatencySamples().begin(), s.LatencySamples().end());
+            gaps.insert(gaps.end(), s.SnapshotGaps().begin(), s.SnapshotGaps().end());
             s.LatencySamples().clear();
             s.SnapshotGaps().clear();
 
             const long long bytes = s.BytesIn();
-            g_bytesIn.fetch_add(bytes - last_bytes[i]);
-            last_bytes[i] = bytes;
+            g_bytesIn.fetch_add(bytes - b.lastBytes);
+            b.lastBytes = bytes;
             const long long snaps = s.SnapshotsIn();
-            g_snapshots.fetch_add(snaps - last_snaps[i]);
-            last_snaps[i] = snaps;
+            g_snapshots.fetch_add(snaps - b.lastSnaps);
+            b.lastSnaps = snaps;
         }
         const double loop_ms = std::chrono::duration<double, std::milli>(Clock::now() - loop_start).count();
-        if (step >= 0)
         {
             std::lock_guard<std::mutex> lg(td.m);
-            StepSamples &ss = td.steps[static_cast<size_t>(step)];
-            ss.latency.insert(ss.latency.end(), lat.begin(), lat.end());
-            ss.gaps.insert(ss.gaps.end(), gaps.begin(), gaps.end());
-            ss.loopMs.push_back(loop_ms);
+            if (step >= 0 && static_cast<size_t>(step) < td.steps.size())
+            {
+                Samples &ss = td.steps[static_cast<size_t>(step)];
+                ss.latency.insert(ss.latency.end(), lat.begin(), lat.end());
+                ss.gaps.insert(ss.gaps.end(), gaps.begin(), gaps.end());
+                ss.loopMs.push_back(loop_ms);
+            }
+            for (const auto &w : ttg_wave)
+                if (static_cast<size_t>(w.first) < td.steps.size())
+                    td.steps[static_cast<size_t>(w.first)].timeToGame.push_back(w.second);
+            td.second.latency.insert(td.second.latency.end(), lat.begin(), lat.end());
+            td.second.gaps.insert(td.second.gaps.end(), gaps.begin(), gaps.end());
+            td.second.loopMs.push_back(loop_ms);
         }
         lat.clear();
         gaps.clear();
+        ttg_wave.clear();
         td.iterations.fetch_add(1);
         std::this_thread::sleep_for(5ms);
     }
-    for (auto &b : td.bots) // 마지막 단계 마무리
+    for (auto &b : bots) // 마지막 단계 마무리
         if (b.inGame && !b.failed)
             FinishStep(b, td);
+    for (auto &b : bots)
+        b.session->Close(nullptr);
 }
 
 // 모든 스레드가 지금부터 두 바퀴 이상 돌 때까지 (단계가 바뀐 것을 모든 봇이 보게)
@@ -313,43 +345,68 @@ struct ServerRow
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
 };
 
-std::vector<ServerRow> ReadServerStats(const std::string &path)
+// 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
+class ServerTail
 {
+public:
     std::vector<ServerRow> rows;
-    std::ifstream f(path);
-    std::string line;
-    std::getline(f, line); // 머리줄
-    while (std::getline(f, line))
+
+    void Poll(const std::string &path)
     {
-        std::vector<std::string> c;
-        std::stringstream ss(line);
-        std::string cell;
-        while (std::getline(ss, cell, ','))
-            c.push_back(cell);
-        if (c.size() < 13)
-            continue;
-        ServerRow r;
-        r.unixMs = std::atoll(c[0].c_str());
-        r.users = std::atoi(c[2].c_str());
-        r.tickAvg = std::atof(c[4].c_str());
-        r.tickP99 = std::atof(c[5].c_str());
-        r.tickMax = std::atof(c[6].c_str());
-        r.overruns = std::atof(c[7].c_str());
-        r.kbOut = std::atof(c[11].c_str());
-        r.pending = std::atof(c[12].c_str());
-        if (c.size() > 21)
-            r.ticks = std::atof(c[21].c_str());
-        rows.push_back(r);
+        std::ifstream f(path, std::ios::binary);
+        if (!f)
+            return;
+        f.seekg(0, std::ios::end);
+        const std::streamoff size = f.tellg();
+        if (size < pos_) // 서버가 새로 시작해서 파일이 다시 써졌다
+        {
+            pos_ = 0;
+            rows.clear();
+        }
+        if (size == pos_)
+            return;
+        f.seekg(pos_);
+        std::string chunk(static_cast<size_t>(size - pos_), '\0');
+        f.read(&chunk[0], static_cast<std::streamsize>(chunk.size()));
+        const size_t end = chunk.rfind('\n');
+        if (end == std::string::npos)
+            return; // 아직 한 줄이 다 써지지 않았다
+        pos_ += static_cast<std::streamoff>(end + 1);
+        std::stringstream lines(chunk.substr(0, end));
+        std::string line;
+        while (std::getline(lines, line))
+        {
+            std::vector<std::string> c;
+            std::stringstream ss(line);
+            std::string cell;
+            while (std::getline(ss, cell, ','))
+                c.push_back(cell);
+            if (c.size() < 13 || c[0].empty() || c[0][0] < '0' || c[0][0] > '9')
+                continue; // 머리줄 등
+            ServerRow r;
+            r.unixMs = std::atoll(c[0].c_str());
+            r.users = std::atoi(c[2].c_str());
+            r.tickAvg = std::atof(c[4].c_str());
+            r.tickP99 = std::atof(c[5].c_str());
+            r.tickMax = std::atof(c[6].c_str());
+            r.overruns = std::atof(c[7].c_str());
+            r.kbOut = std::atof(c[11].c_str());
+            r.pending = std::atof(c[12].c_str());
+            if (c.size() > 21)
+                r.ticks = std::atof(c[21].c_str());
+            rows.push_back(r);
+        }
     }
-    return rows;
-}
+
+private:
+    std::streamoff pos_ = 0;
+};
 
 // ---------------------------------------------------------------- 단계 결과
 
 struct StepResult
 {
     int target = 0, reached = 0, dropped = 0, failed = 0;
-    double seconds = 0;
     long long fromUnixMs = 0, toUnixMs = 0;
     double rateAvg = 0, rateMin = 0, gap50 = 0, gap99 = 0, gapMax = 0, lat50 = 0, lat99 = 0, latMax = 0;
     double loop99 = 0, ttg99 = 0;
@@ -363,16 +420,12 @@ struct StepResult
 StepResult Collect(int step)
 {
     StepResult r;
-    StepSamples all;
+    Samples all;
     for (auto &t : g_threads)
     {
         std::lock_guard<std::mutex> lg(t->m);
-        const StepSamples &s = t->steps[static_cast<size_t>(step)];
-        all.latency.insert(all.latency.end(), s.latency.begin(), s.latency.end());
-        all.gaps.insert(all.gaps.end(), s.gaps.begin(), s.gaps.end());
-        all.rates.insert(all.rates.end(), s.rates.begin(), s.rates.end());
-        all.loopMs.insert(all.loopMs.end(), s.loopMs.begin(), s.loopMs.end());
-        all.timeToGame.insert(all.timeToGame.end(), s.timeToGame.begin(), s.timeToGame.end());
+        all.Append(t->steps[static_cast<size_t>(step)]);
+        t->steps[static_cast<size_t>(step)] = Samples(); // 끝난 단계의 표본은 버린다 (오래 돌아도 메모리가 늘지 않게)
     }
     double sum = 0;
     r.rateMin = all.rates.empty() ? 0 : 1e9;
@@ -454,9 +507,44 @@ void Judge(StepResult &r)
     r.broken = b;
 }
 
+// --keep-going 에서도 멈출 이유 (비어 있으면 계속). 더 늘려도 측정이 의미가 없는 상태
+std::string Hopeless(const StepResult &r, int wave_size)
+{
+    char buf[160];
+    if (r.dropped > r.target / 2)
+    {
+        std::snprintf(buf, sizeof(buf), "more than half of the clients dropped (%d of %d)", r.dropped, r.target);
+        return buf;
+    }
+    if (r.failed >= (std::max)(1, wave_size / 2))
+    {
+        std::snprintf(buf, sizeof(buf),
+                      "%d connections refused (server full: TCPServer --max-users, or out of local ports)", r.failed);
+        return buf;
+    }
+    if (r.reached < r.target / 2)
+    {
+        std::snprintf(buf, sizeof(buf), "only %d of %d clients got into a game", r.reached, r.target);
+        return buf;
+    }
+    if (r.lat99 > g_cfg.hopelessLatencyP99)
+    {
+        std::snprintf(buf, sizeof(buf), "input delay p99 %.0f ms (over %.0f ms)", r.lat99, g_cfg.hopelessLatencyP99);
+        return buf;
+    }
+    if (r.loop99 > g_cfg.hopelessBotLoopP99)
+    {
+        std::snprintf(buf, sizeof(buf),
+                      "bot loop p99 %.0f ms: this PC cannot drive more bots (run LoadTest on another PC or add --threads)",
+                      r.loop99);
+        return buf;
+    }
+    return std::string();
+}
+
 std::string TableRow(const StepResult &r)
 {
-    char buf[512];
+    char buf[640];
     char server[160] = "-";
     if (r.hasServer)
         std::snprintf(server, sizeof(server), "%.2f / %.2f / %.2f | %.0f (%.2f%%) | %.0f", r.tickAvg, r.tickP99,
@@ -474,49 +562,106 @@ const char *kTableHead =
     "server tick avg / p99 / max ms | ticks > 16.7 ms | server out KB/s | bot loop p99 ms | verdict |\n"
     "|---|---|---|---|---|---|---|---|---|---|---|";
 
+dash::Step ToDash(const StepResult &r)
+{
+    dash::Step s;
+    s.target = r.target;
+    s.reached = r.reached;
+    s.dropped = r.dropped;
+    s.rateAvg = r.rateAvg;
+    s.rateMin = r.rateMin;
+    s.gap99 = r.gap99;
+    s.lat50 = r.lat50;
+    s.lat99 = r.lat99;
+    s.loop99 = r.loop99;
+    s.hasServer = r.hasServer;
+    s.tickAvg = r.tickAvg;
+    s.tickP99 = r.tickP99;
+    s.tickMax = r.tickMax;
+    s.overrunPct = r.overrunPercent;
+    s.kbOut = r.kbOut;
+    s.verdict = r.broken;
+    return s;
+}
+
+void PrintUsage()
+{
+    std::printf(
+        "usage: LoadTest [--ip 127.0.0.1] [--port 9000] [--ramp 200] [--threads N] [--input-hz 20]\n"
+        "  fixed load:  [--clients 400] [--duration 60]\n"
+        "  stress:      --step 200 [--max 0 (= no limit)] [--step-seconds 15] [--keep-going]\n"
+        "  output:      [--server-stats <server.csv>] [--dashboard 8080 | 0] [--no-open] [--html <file.html>]\n"
+        "               [--csv <per-second.csv>] [--report <table.md>]\n"
+        "\n"
+        "example (two windows):\n"
+        "  TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-users 20000\n"
+        "  LoadTest.exe --step 200 --server-stats ..\\server\\server.csv\n");
+}
+
 bool ParseArgs(int argc, char **argv)
 {
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
         auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : nullptr; };
+        static const char *kNeedsValue[] = {"--ip",      "--port",  "--clients",      "--duration", "--step",
+                                            "--max",     "--ramp",  "--step-seconds", "--threads",  "--input-hz",
+                                            "--csv",     "--html",  "--server-stats", "--report",   "--map",
+                                            "--dashboard"};
         const char *v = nullptr;
-        if (a == "--ip" && (v = next()))
-            g_cfg.ip = v;
-        else if (a == "--port" && (v = next()))
-            g_cfg.port = std::atoi(v);
-        else if (a == "--clients" && (v = next()))
-            g_cfg.clients = (std::max)(4, std::atoi(v) / 4 * 4); // 방이 4명씩이므로 4의 배수
-        else if (a == "--duration" && (v = next()))
-            g_cfg.duration = (std::max)(1, std::atoi(v));
-        else if (a == "--step" && (v = next()))
-            g_cfg.step = (std::max)(4, std::atoi(v) / 4 * 4);
-        else if (a == "--max" && (v = next()))
-            g_cfg.max = (std::max)(4, std::atoi(v) / 4 * 4);
-        else if (a == "--step-seconds" && (v = next()))
-            g_cfg.stepSeconds = (std::max)(2, std::atoi(v));
-        else if (a == "--keep-going")
+        if (a == "--keep-going")
             g_cfg.keepGoing = true;
-        else if (a == "--ramp" && (v = next()))
-            g_cfg.ramp = (std::max)(1, std::atoi(v));
-        else if (a == "--threads" && (v = next()))
-            g_cfg.threads = (std::max)(1, std::atoi(v));
-        else if (a == "--input-hz" && (v = next()))
-            g_cfg.inputHz = (std::max)(1, std::atoi(v));
-        else if (a == "--csv" && (v = next()))
-            g_cfg.csv = v;
-        else if (a == "--server-stats" && (v = next()))
-            g_cfg.serverStats = v;
-        else if (a == "--report" && (v = next()))
-            g_cfg.report = v;
-        else if (a == "--map" && (v = next()))
-            ; // run-server-test.ps1 이 모든 테스트에 넘기는 인자 (여기서는 쓰지 않음)
+        else if (a == "--no-open")
+            g_cfg.openBrowser = false;
+        else if (std::find_if(std::begin(kNeedsValue), std::end(kNeedsValue),
+                              [&a](const char *k) { return a == k; }) != std::end(kNeedsValue))
+        {
+            if (!(v = next()))
+            {
+                std::printf("%s needs a value (for example: %s %s)\n\n", a.c_str(), a.c_str(),
+                            a == "--server-stats" ? "..\\server\\server.csv" : "...");
+                PrintUsage();
+                return false;
+            }
+            if (a == "--ip")
+                g_cfg.ip = v;
+            else if (a == "--port")
+                g_cfg.port = std::atoi(v);
+            else if (a == "--clients")
+                g_cfg.clients = (std::max)(4, std::atoi(v) / 4 * 4); // 방이 4명씩이므로 4의 배수
+            else if (a == "--duration")
+                g_cfg.duration = (std::max)(1, std::atoi(v));
+            else if (a == "--step")
+                g_cfg.step = (std::max)(4, std::atoi(v) / 4 * 4);
+            else if (a == "--max")
+                g_cfg.max = std::atoi(v) <= 0 ? 0 : (std::max)(4, std::atoi(v) / 4 * 4);
+            else if (a == "--step-seconds")
+                g_cfg.stepSeconds = (std::max)(2, std::atoi(v));
+            else if (a == "--ramp")
+                g_cfg.ramp = (std::max)(1, std::atoi(v));
+            else if (a == "--threads")
+                g_cfg.threads = (std::max)(1, std::atoi(v));
+            else if (a == "--input-hz")
+                g_cfg.inputHz = (std::max)(1, std::atoi(v));
+            else if (a == "--csv")
+                g_cfg.csv = v;
+            else if (a == "--html")
+            {
+                g_cfg.html = v;
+                g_cfg.htmlSet = true;
+            }
+            else if (a == "--server-stats")
+                g_cfg.serverStats = v;
+            else if (a == "--report")
+                g_cfg.report = v;
+            else if (a == "--dashboard")
+                g_cfg.dashboard = (std::max)(0, std::atoi(v));
+            // --map: run-server-test.ps1 이 모든 테스트에 넘기는 인자 (여기서는 쓰지 않음)
+        }
         else
         {
-            std::printf("usage: LoadTest [--ip 127.0.0.1] [--port 9000] [--ramp 200] [--threads 4] [--input-hz 20]\n"
-                        "                 fixed:  [--clients 400] [--duration 60]\n"
-                        "                 stress: --step 200 [--max 2000] [--step-seconds 15] [--keep-going]\n"
-                        "                 output: [--csv per-second.csv] [--server-stats server.csv] [--report table.md]\n");
+            std::printf("unknown option: %s\n\n", a.c_str());
+            PrintUsage();
             return false;
         }
     }
@@ -535,64 +680,126 @@ int main(int argc, char **argv)
     // 그러면 봇이 소켓을 늦게 읽어서 지연과 간격이 실제보다 크게 나온다. 1ms 로 올린다.
     timeBeginPeriod(1);
 #endif
+    std::signal(SIGINT, OnInterrupt);
 
     const bool stress = g_cfg.step > 0;
     const int wave_size = stress ? g_cfg.step : g_cfg.clients;
-    const int total = stress ? (std::max)(g_cfg.step, g_cfg.max / g_cfg.step * g_cfg.step) : g_cfg.clients;
-    const int waves = total / wave_size;
+    const int max_waves = !stress ? 1 : (g_cfg.max > 0 ? (std::max)(1, g_cfg.max / g_cfg.step) : 1 << 30);
     const int measure_seconds = stress ? g_cfg.stepSeconds : g_cfg.duration;
-    if (waves > 256)
-    {
-        std::printf("too many steps (max 256)\n");
-        return 2;
-    }
+    if (g_cfg.threads <= 0)
+        g_cfg.threads = (std::max)(4, static_cast<int>(std::thread::hardware_concurrency()) / 2);
+    if (g_cfg.dashboard < 0)
+        g_cfg.dashboard = stress ? 8080 : 0;
+    if (!g_cfg.htmlSet && stress)
+        g_cfg.html = "stress-report.html";
+
+    char limit[32] = "no limit";
+    if (stress && g_cfg.max > 0)
+        std::snprintf(limit, sizeof(limit), "up to %d", max_waves * wave_size);
     if (stress)
-        std::printf("stress test: +%d clients per step up to %d, %d s per step, %d/s ramp, %d threads, %d inputs/s\n",
-                    wave_size, total, measure_seconds, g_cfg.ramp, g_cfg.threads, g_cfg.inputHz);
+        std::printf("stress test: +%d clients per step, %s, %d s per step, %d/s ramp, %d threads, %d inputs/s%s\n",
+                    wave_size, limit, measure_seconds, g_cfg.ramp, g_cfg.threads, g_cfg.inputHz,
+                    g_cfg.keepGoing ? ", keep going past the limits" : ", stop at the first step over the limits");
     else
-        std::printf("load test: %d clients, %d s measured, %d/s ramp, %d threads, %d inputs/s\n", total,
+        std::printf("load test: %d clients, %d s measured, %d/s ramp, %d threads, %d inputs/s\n", wave_size,
                     measure_seconds, g_cfg.ramp, g_cfg.threads, g_cfg.inputHz);
+    if (stress && g_cfg.serverStats.empty())
+        std::printf("note: no --server-stats, so server tick times are not shown (TCPServer ... --stats server.csv, "
+                    "then LoadTest ... --server-stats <path to server.csv>)\n");
     std::fflush(stdout);
 
-    // 봇을 미리 모두 만들어 스레드에 나눠 담는다. 단계가 시작되면 그 단계의 봇이 접속한다.
+    dash::Dashboard board;
+    board.title = stress ? "BOBY 스트레스 테스트 (+" + std::to_string(wave_size) + "명씩)" : "BOBY 부하 테스트";
+    bool board_on = false;
+    if (g_cfg.dashboard > 0)
+    {
+        int port = g_cfg.dashboard;
+        for (; port < g_cfg.dashboard + 10 && !board_on; ++port)
+            board_on = board.Start(port);
+        --port;
+        if (board_on)
+        {
+            char url[64];
+            std::snprintf(url, sizeof(url), "http://localhost:%d/", port);
+            std::printf("dashboard: %s (Ctrl+C stops the test and keeps the results)\n", url);
+#ifdef _WIN32
+            if (g_cfg.openBrowser)
+                std::system((std::string("start \"\" ") + url).c_str());
+#endif
+        }
+        else
+            std::printf("dashboard: could not listen on ports %d-%d, continuing without it\n", g_cfg.dashboard,
+                        g_cfg.dashboard + 9);
+        std::fflush(stdout);
+    }
+
     for (int t = 0; t < g_cfg.threads; ++t)
-    {
         g_threads.emplace_back(new ThreadData);
-        g_threads.back()->steps.resize(static_cast<size_t>(waves));
-    }
-    for (int i = 0; i < total; ++i)
-    {
-        Bot b;
-        char name[MAX_NUM_NAME];
-        std::snprintf(name, sizeof(name), "lt%04d", i);
-        b.session.reset(new GameSession(name));
-        b.session->quiet = true;
-        b.wave = i / wave_size;
-        b.indexInWave = i % wave_size;
-        b.rng.seed(static_cast<unsigned>(i) * 7919u + 1u);
-        g_threads[static_cast<size_t>(i % g_cfg.threads)]->bots.push_back(std::move(b));
-    }
     std::vector<std::thread> threads;
     for (auto &t : g_threads)
         threads.emplace_back(RunThread, std::ref(*t));
 
     FILE *csv = g_cfg.csv.empty() ? nullptr : OpenWrite(g_cfg.csv);
     if (csv)
-        std::fprintf(csv, "time_s,step,connected,in_game,snapshots_s,kb_in_s,inputs_s,dropped\n");
+        std::fprintf(csv, "time_s,step,target,connected,in_game,snapshots_s,kb_in_s,inputs_s,dropped,lat_p50_ms,"
+                          "lat_p99_ms,gap_p99_ms,bot_loop_p99_ms\n");
+    ServerTail server;
     long long prev_bytes = 0, prev_snaps = 0, prev_inputs = 0;
     double t = 0;
+    int target = 0;
     auto second = [&](const char *phase, int step) {
         std::this_thread::sleep_for(1s);
         ++t;
         const long long bytes = g_bytesIn.load(), snaps = g_snapshots.load(), inputs = g_inputs.load();
-        std::printf("[load] %s t=%3.0fs connected %d in game %d | %lld snapshots/s, %.1f KB/s in, %lld inputs/s | "
-                    "dropped %d, failed %d\n",
-                    phase, t, g_connected.load(), g_inGame.load(), snaps - prev_snaps, (bytes - prev_bytes) / 1024.0,
-                    inputs - prev_inputs, g_dropped.load(), g_failedConnect.load());
+        Samples sec;
+        for (auto &th : g_threads)
+        {
+            std::lock_guard<std::mutex> lg(th->m);
+            sec.Append(th->second);
+            th->second = Samples();
+        }
+        dash::Point p;
+        p.t = t;
+        p.step = step;
+        p.target = target;
+        p.connected = g_connected.load();
+        p.inGame = g_inGame.load();
+        p.dropped = g_dropped.load();
+        p.snapRate = p.inGame > 0 ? static_cast<double>(snaps - prev_snaps) / p.inGame : 0.0;
+        p.kbIn = (bytes - prev_bytes) / 1024.0;
+        if (!sec.latency.empty())
+        {
+            p.lat50 = Percentile(sec.latency, 0.5);
+            p.lat99 = Percentile(sec.latency, 0.99);
+        }
+        if (!sec.gaps.empty())
+            p.gap99 = Percentile(sec.gaps, 0.99);
+        p.botLoop99 = Percentile(sec.loopMs, 0.99);
+        if (!g_cfg.serverStats.empty())
+        {
+            server.Poll(g_cfg.serverStats);
+            if (!server.rows.empty() && UnixMs() - server.rows.back().unixMs < 3000)
+            {
+                const ServerRow &r = server.rows.back();
+                p.hasServer = true;
+                p.tickAvg = r.tickAvg;
+                p.tickP99 = r.tickP99;
+                p.tickMax = r.tickMax;
+                p.overrunPct = r.ticks > 0 ? 100.0 * r.overruns / r.ticks : 0.0;
+                p.kbOut = r.kbOut;
+                p.serverUsers = r.users;
+            }
+        }
+        board.AddPoint(p);
+        std::printf("[load] %s t=%3.0fs target %d connected %d in game %d | %lld snapshots/s, %.1f KB/s in, "
+                    "%lld inputs/s | delay p99 %.0f ms | bot loop p99 %.1f ms | dropped %d, failed %d\n",
+                    phase, t, target, p.connected, p.inGame, snaps - prev_snaps, p.kbIn, inputs - prev_inputs,
+                    p.lat99, p.botLoop99, p.dropped, g_failedConnect.load());
         if (csv)
         {
-            std::fprintf(csv, "%.0f,%d,%d,%d,%lld,%.1f,%lld,%d\n", t, step, g_connected.load(), g_inGame.load(),
-                         snaps - prev_snaps, (bytes - prev_bytes) / 1024.0, inputs - prev_inputs, g_dropped.load());
+            std::fprintf(csv, "%.0f,%d,%d,%d,%d,%lld,%.1f,%lld,%d,%.1f,%.1f,%.1f,%.2f\n", t, step, target,
+                         p.connected, p.inGame, snaps - prev_snaps, p.kbIn, inputs - prev_inputs, p.dropped, p.lat50,
+                         p.lat99, p.gap99, p.botLoop99);
             std::fflush(csv);
         }
         std::fflush(stdout);
@@ -603,50 +810,100 @@ int main(int argc, char **argv)
 
     std::vector<StepResult> results;
     int last_ok = 0;
-    std::string first_break;
-    for (int w = 0; w < waves; ++w)
+    std::string first_break, stop_reason;
+    int next_bot = 0;
+    for (int w = 0; w < max_waves && !g_interrupted; ++w)
     {
-        const int target = (w + 1) * wave_size;
-        // 1) 이번 단계의 봇을 접속시키고 모두 게임에 들어갈 때까지
-        g_waveStartNs[w] = NowNs() + 100000000LL;
-        g_wavesActive = w + 1;
+        target = (w + 1) * wave_size;
+        // 0) 이번 단계의 봇을 만들어 스레드에 나눠 준다. 접속 시각은 ramp 에 맞춰 펼친다
+        for (auto &th : g_threads)
+        {
+            std::lock_guard<std::mutex> lg(th->m);
+            th->steps.resize(static_cast<size_t>(w + 1));
+        }
+        const auto wave_start = Clock::now() + 100ms;
+        std::vector<std::vector<Bot>> per_thread(g_threads.size());
+        for (int i = 0; i < wave_size; ++i, ++next_bot)
+        {
+            Bot b;
+            char name[MAX_NUM_NAME];
+            std::snprintf(name, sizeof(name), "lt%05d", next_bot % 100000);
+            b.session.reset(new GameSession(name));
+            b.session->quiet = true;
+            b.wave = w;
+            b.connectAt = wave_start + std::chrono::microseconds(static_cast<long long>(i) * 1000000 / g_cfg.ramp);
+            b.rng.seed(static_cast<unsigned>(next_bot) * 7919u + 1u);
+            per_thread[static_cast<size_t>(next_bot) % g_threads.size()].push_back(std::move(b));
+        }
+        for (size_t i = 0; i < g_threads.size(); ++i)
+        {
+            std::lock_guard<std::mutex> lg(g_threads[i]->m);
+            for (auto &b : per_thread[i])
+                g_threads[i]->incoming.push_back(std::move(b));
+        }
+
+        // 1) 이번 단계의 봇이 모두 게임에 들어갈 때까지
+        board.SetPhase(std::to_string(target) + "명으로 늘리는 중 (초당 " + std::to_string(g_cfg.ramp) + "명 접속)");
+        board.SetHeld(last_ok, target);
         const auto deadline = Clock::now() + std::chrono::seconds(wave_size / g_cfg.ramp + 20);
-        while (g_inGame.load() + g_failedConnect.load() + g_dropped.load() < target && Clock::now() < deadline)
+        while (g_inGame.load() + g_failedConnect.load() + g_dropped.load() < target && Clock::now() < deadline &&
+               !g_interrupted)
             second("ramp", -1);
+        if (g_interrupted)
+            break;
 
         // 2) 측정
-        StepResult r;
-        r.target = target;
-        r.reached = g_inGame.load();
-        r.fromUnixMs = UnixMs();
+        board.SetPhase(std::to_string(target) + "명 측정 중 (" + std::to_string(measure_seconds) + "초)");
+        const int reached = g_inGame.load();
+        const long long from_ms = UnixMs();
         g_step = w;
-        for (int s = 0; s < measure_seconds; ++s)
+        for (int s = 0; s < measure_seconds && !g_interrupted; ++s)
             second(stress ? "step" : "load", w);
         g_step = -1;
-        r.toUnixMs = UnixMs();
+        const long long to_ms = UnixMs();
         WaitForThreads();
-        StepResult collected = Collect(w);
-        collected.target = r.target;
-        collected.reached = (std::min)(r.reached, target);
-        collected.dropped = g_dropped.load(); // 시작부터 지금까지 끊긴 수
-        collected.failed = g_failedConnect.load();
-        collected.fromUnixMs = r.fromUnixMs;
-        collected.toUnixMs = r.toUnixMs;
+        StepResult r = Collect(w);
+        r.target = target;
+        r.reached = (std::min)(reached, target);
+        r.dropped = g_dropped.load(); // 시작부터 지금까지 끊긴 수
+        r.failed = g_failedConnect.load();
+        r.fromUnixMs = from_ms;
+        r.toUnixMs = to_ms;
         if (!g_cfg.serverStats.empty())
-            AttachServer(collected, ReadServerStats(g_cfg.serverStats));
-        Judge(collected);
-        results.push_back(collected);
-        std::printf("[step] %s\n", TableRow(collected).c_str());
+        {
+            server.Poll(g_cfg.serverStats);
+            AttachServer(r, server.rows);
+        }
+        Judge(r);
+        results.push_back(r);
+        board.AddStep(ToDash(r));
+        std::printf("[step] %s\n", TableRow(r).c_str());
         std::fflush(stdout);
-        if (collected.broken.empty())
+        if (r.broken.empty())
             last_ok = target;
         else if (first_break.empty())
-            first_break = std::to_string(target) + " clients: " + collected.broken;
-        if (!collected.broken.empty() && stress && !g_cfg.keepGoing)
+            first_break = std::to_string(target) + " clients: " + r.broken;
+        board.SetHeld(last_ok, target);
+        if (g_interrupted)
             break;
-        if (g_dropped.load() > target / 2)
-            break; // 절반 넘게 끊기면 더 늘려도 의미가 없다
+        if (!stress)
+            break;
+        if (!r.broken.empty() && !g_cfg.keepGoing)
+        {
+            stop_reason = "over the limits at " + std::to_string(target) + " clients";
+            break;
+        }
+        const std::string hopeless = Hopeless(r, wave_size);
+        if (!hopeless.empty())
+        {
+            stop_reason = hopeless;
+            break;
+        }
     }
+    if (g_interrupted)
+        stop_reason = "stopped with Ctrl+C";
+    else if (stop_reason.empty() && stress)
+        stop_reason = "reached --max";
     g_stop = true;
     for (auto &th : threads)
         th.join();
@@ -657,6 +914,8 @@ int main(int argc, char **argv)
     std::printf("\n%s\n", kTableHead);
     for (const auto &r : results)
         std::printf("%s\n", TableRow(r).c_str());
+    if (stress)
+        std::printf("stopped: %s\n", stop_reason.c_str());
     if (!g_cfg.report.empty())
     {
         if (FILE *f = OpenWrite(g_cfg.report))
@@ -670,19 +929,51 @@ int main(int argc, char **argv)
                             "one-second values. Bot loop p99 above 5 ms means the bots, not the server, were short of "
                             "CPU at that step.\n",
                          g_cfg.minSnapshotRate, g_cfg.maxGapP99, g_cfg.maxLatencyP99, g_cfg.maxOverrunPercent);
+            if (stress)
+                std::fprintf(f, "\nStopped: %s.\n", stop_reason.c_str());
             std::fclose(f);
         }
     }
 
+    // 대시보드 마지막 상태 + HTML 파일
+    {
+        std::string verdict = last_ok > 0 ? "기준 안에서 " + std::to_string(last_ok) + "명" : "기준 안에서 버틴 단계 없음";
+        if (!first_break.empty())
+            verdict += " / 처음 넘은 단계: " + first_break;
+        board.SetPhase("끝남: " + stop_reason, verdict, !first_break.empty());
+        board.SetHeld(last_ok, target);
+        if (!g_cfg.html.empty())
+        {
+            if (FILE *f = OpenWrite(g_cfg.html))
+            {
+                const std::string page = board.StaticHtml();
+                std::fwrite(page.data(), 1, page.size(), f);
+                std::fclose(f);
+                std::printf("report: %s (open it in a browser)\n", g_cfg.html.c_str());
+            }
+        }
+        if (board_on)
+        {
+            std::this_thread::sleep_for(2s); // 열려 있는 화면이 마지막 상태를 한 번 더 읽게
+            board.Stop();
+        }
+    }
+
+    if (results.empty())
+    {
+        Report(false, "no step finished (" + (stop_reason.empty() ? std::string("stopped") : stop_reason) + ")");
+        net::Cleanup();
+        return 1;
+    }
     const StepResult &last = results.back();
-    char buf[400];
+    char buf[512];
     bool ok;
     if (stress)
     {
         // 스트레스는 한계를 찾는 것이 목적이라 실패로 치지 않는다
-        std::snprintf(buf, sizeof(buf), "stress: held %d clients within the limits%s%s", last_ok,
-                      first_break.empty() ? " (no limit reached up to the maximum)" : "; first over the limits at ",
-                      first_break.c_str());
+        std::snprintf(buf, sizeof(buf), "stress: held %d clients within the limits%s%s (stopped: %s)", last_ok,
+                      first_break.empty() ? " (no limit reached)" : "; first over the limits at ",
+                      first_break.c_str(), stop_reason.c_str());
         Report(true, buf);
         ok = true;
     }

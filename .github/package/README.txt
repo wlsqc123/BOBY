@@ -42,17 +42,32 @@ veles\Veles.exe             3D 클라이언트 (Debug)
 
 동접 부하 / 스트레스 테스트 (testclient\LoadTest.exe)
 ----------------------------------------------------
-1. 서버를 계측과 함께 실행:  server\TCPServer.exe 9000 --stats server.csv --quiet
-   (--tick-threads N: 방 갱신을 나눠 맡을 스레드 수. 기본은 CPU 코어 수 - 1)
-2. 다른 창에서:
+1. 서버를 계측과 함께 실행:
+     server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-users 20000
+   (--max-users N: 동시 접속 상한, 기본 5000. 플레이어 하나에 약 9 KB
+    --max-conn-per-ip 0: 봇이 모두 같은 IP 라서 IP 당 접속 제한을 끈다
+    --tick-threads N: 방 갱신을 나눠 맡을 스레드 수. 기본은 CPU 코어 수 - 1)
+2. 다른 창에서 (testclient 폴더):
    - 고정 부하:   LoadTest.exe --clients 400 --duration 60
-   - 스트레스:    LoadTest.exe --step 200 --max 2000 --step-seconds 15 --server-stats ..\server\server.csv --report stress.md
-     봇을 200명씩 늘려 가며 단계마다 15초씩 재고, 기준(가장 느린 클라이언트 스냅샷 25/s, 간격 p99 100ms,
-     입력 지연 p99 150ms, 서버 틱 p99 16.7ms)을 처음 넘는 단계에서 멈춥니다 (--keep-going 이면 끝까지).
+   - 스트레스:    LoadTest.exe --step 200 --server-stats ..\server\server.csv
+     * 상한 없이 200명씩 늘려 가며 단계마다 15초씩 잽니다 (--max N 으로 상한, --step-seconds 로 단계 길이).
+     * 브라우저에 실시간 대시보드가 열립니다: http://localhost:8080
+       (클라이언트 수, 서버 틱, 스냅샷 속도, 입력 지연, 트래픽, 봇 루프 시간, 인원별 확장성 그래프, 단계별 표)
+       --dashboard 0 으로 끄고, --no-open 이면 브라우저를 열지 않습니다.
+     * 끝나면 같은 화면을 stress-report.html 로 남깁니다 (--html 로 이름 변경). 서버 없이 열립니다.
+     * 기준(가장 느린 클라이언트 스냅샷 25/s, 간격 p99 100ms, 입력 지연 p99 150ms,
+       16.7ms 를 넘긴 서버 틱 1% 이하)을 처음 넘는 단계에서 멈춥니다.
+       --keep-going 이면 기준을 넘어도 계속 늘리고, 더 늘려도 의미가 없을 때 멈춥니다:
+       절반 넘게 끊김, 접속 거부(서버 --max-users 초과 또는 이 PC 의 포트 부족), 입력 지연 p99 2초 초과,
+       봇 루프 p99 50ms 초과(봇을 돌리는 PC 가 먼저 한계).
+     * Ctrl+C 로 언제든 멈출 수 있고, 그때까지의 결과를 표와 HTML 로 남깁니다.
    - 단계마다 표 한 줄: 클라이언트 수, 스냅샷 속도, 간격, 입력 지연, 서버 틱 시간, 서버 송신량, 봇 루프 시간
      (봇 루프 p99 가 5ms 를 넘으면 봇 쪽 CPU 가 부족한 것이라 그 단계의 값은 실제보다 나쁘게 나옵니다)
-   - 서버와 봇을 다른 PC 에서 돌리려면 --ip 서버주소
-3. 서버 최대 인원은 2000명 (방 500개) 입니다.
+   - --server-stats 를 빼면 서버 틱 그래프 없이 클라이언트 쪽 값만 나옵니다.
+   - 서버와 봇을 다른 PC 에서 돌리려면 --ip 서버주소 (봇 PC 여러 대로 나눠 돌리면 더 많이 늘릴 수 있습니다)
+3. PC 한 대에서 봇을 만 단위로 늘리면 Windows 의 임시 포트(기본 약 16,000개)가 먼저 바닥날 수 있습니다.
+   그때는 접속 거부로 멈춥니다. 늘리려면 관리자 명령 프롬프트에서:
+     netsh int ipv4 set dynamicport tcp start=10000 num=55000
 
 게임 중 패킷 흐름
 -----------------
