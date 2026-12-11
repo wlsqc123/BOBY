@@ -7,11 +7,14 @@
 //
 // 사용법: TestClient2D.exe [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 3] [--weapon rifle|sniper|shotgun]
 //                          [--tester]
+//  - 봇은 플레이어 AI(PlayerAI.h)가 조종한다: 나를 따라다니며 엄호 (Escort).
+//    P (또는 --autopilot): 내 캐릭터도 AI 가 조종 -> 4명 모두 알아서 게임을 진행 (Clear)
 //  - F2 (또는 --tester): 패킷 테스터 창. 주고받은 패킷 목록과 내용, 패킷 직접 보내기, 파일 기록 (PacketTesterWindow.h)
 
 #include "GameSession.h"
 #include "MapView.h"
 #include "PacketTesterWindow.h"
+#include "PlayerAI.h"
 #include "../../Common/GameBalance.h"
 
 #include <windowsx.h>
@@ -40,10 +43,11 @@ struct Config
     WEAPON_TYPE weapon = WeaponRifle;
     std::string map_path; // 맵 파일(boby_map.json) 경로. 비어 있으면 자동으로 찾음
     bool open_tester = false; // 시작할 때 패킷 테스터 창을 연다
+    bool autopilot = false;   // 시작할 때부터 내 캐릭터도 AI 가 조종
 };
 
 constexpr ULONGLONG kInputIntervalMs = 33; // 내 입력 전송 주기 (~30Hz)
-constexpr ULONGLONG kBotIntervalMs = 100;  // 봇 입력 전송 주기 (10Hz)
+constexpr ULONGLONG kBotIntervalMs = 50;   // 봇 입력 전송 주기 (20Hz, AI 판단 주기)
 constexpr float kDefaultZoom = 0.18f;      // 픽셀 / 월드 단위
 
 const COLORREF kPlayerColors[MAX_NUM_PLAYER] = {RGB(80, 160, 255), RGB(255, 210, 60), RGB(255, 100, 180),
@@ -84,6 +88,16 @@ int g_mouseX = 0, g_mouseY = 0;
 bool g_lmb = false;
 bool g_showSight = true; // V: 몬스터 감지 범위 표시
 PacketTesterWindow g_tester; // F2: 패킷 테스터
+
+// 플레이어 AI: 봇은 나를 엄호(Escort), P 를 누르면 나도 AI 가 조종하고 봇은 알아서 진행(Clear)
+ai::Knowledge g_aiKnowledge;
+bool g_aiReady = false;
+bool g_autopilot = false;
+std::unique_ptr<ai::PlayerAI> g_myBrain;
+std::vector<std::unique_ptr<ai::PlayerAI>> g_botBrains;
+std::string g_myAiStatus;
+std::vector<std::string> g_botAiStatus;
+double AiClock() { return GetTickCount64() / 1000.0; }
 
 // 서버가 판정한 명중 지점 (SC_SHOT 은 쏠 때 한 번만 오므로 잠깐 남겨 그린다)
 struct HitMarker
@@ -352,6 +366,9 @@ void ConnectAll()
     // 접속 직후 보내는 로그인 패킷부터 기록되도록 Connect 전에 연결한다
     g_me->onPacket = [](bool outgoing, const unsigned char *p, int n) { g_tester.OnPacket(outgoing, p, n); };
     g_bots.clear();
+    g_botBrains.clear();
+    g_botAiStatus.clear();
+    g_myBrain.reset();
     g_lmb = false;
 
     if (!g_me->Connect(g_cfg.ip.c_str(), g_cfg.port, g_cfg.name.c_str(), g_cfg.weapon))
@@ -440,6 +457,18 @@ void SendMyInput(ULONGLONG now)
         }
     }
 
+    if (g_autopilot && g_aiReady && me)
+    {
+        // 자동 조종: 내 캐릭터도 Clear 모드 AI 가 입력을 만든다
+        if (!g_myBrain)
+            g_myBrain.reset(new ai::PlayerAI(g_aiKnowledge, g_me->MyIndex()));
+        const ai::Output o = g_myBrain->Think(g_me->Snapshot(), g_me->MyIndex(), ai::Mode::Clear, -1, AiClock());
+        g_myAiStatus = o.status;
+        if (o.shoot)
+            g_flashUntilMs = now + 80;
+        g_me->SendInput(o.keys, o.look, o.aim, o.shoot);
+        return;
+    }
     g_me->SendInput(in, look, cam, shoot);
 }
 
@@ -475,9 +504,28 @@ void Tick()
     if (now - g_lastBotMs >= kBotIntervalMs)
     {
         g_lastBotMs = now;
-        for (auto &b : g_bots)
-            if (b->State() == SessionState::InGame && b->MyIndex() >= 0)
-                b->SendInput(KeyInput{}, Vector3{0, 0, 1}, Vector3{0, 0, 1}, false);
+        g_botBrains.resize(g_bots.size());
+        g_botAiStatus.resize(g_bots.size());
+        for (size_t i = 0; i < g_bots.size(); ++i)
+        {
+            GameSession &b = *g_bots[i];
+            if (b.State() != SessionState::InGame || b.MyIndex() < 0 || !b.HasSnapshot())
+                continue;
+            b.Game().ClearOneShotEvents();
+            if (!g_aiReady)
+            {
+                b.SendInput(KeyInput{}, Vector3{0, 0, 1}, Vector3{0, 0, 1}, false);
+                continue;
+            }
+            if (!g_botBrains[i])
+                g_botBrains[i].reset(new ai::PlayerAI(g_aiKnowledge, b.MyIndex()));
+            // 내가 조종하면 나를 따라다니며 엄호, 자동 조종이면 각자 게임을 진행
+            const int leader = g_me && g_me->MyIndex() >= 0 ? g_me->MyIndex() : -1;
+            const ai::Mode mode = (g_autopilot || leader < 0) ? ai::Mode::Clear : ai::Mode::Escort;
+            const ai::Output o = g_botBrains[i]->Think(b.Snapshot(), b.MyIndex(), mode, leader, AiClock());
+            g_botAiStatus[i] = o.status;
+            b.SendInput(o.keys, o.look, o.aim, o.shoot);
+        }
     }
 
     if (now - g_statSecMs >= 1000)
@@ -683,6 +731,15 @@ void DrawHud(HDC dc, const View &v)
     {
         Text(dc, 10, y, dim, L"Input delay %.0f ms (input sent -> applied in a snapshot)", g_me->LastLatencyMs());
         y += 16;
+        // 플레이어 AI: 내 자동 조종과 봇마다 지금 하는 일
+        Text(dc, 10, y, dim, L"AI: autopilot %ls (P)%ls%ls", g_autopilot ? L"ON" : L"off",
+             g_autopilot ? L" - me: " : L"", g_autopilot ? ToWide(g_myAiStatus.c_str(), 96).c_str() : L"");
+        for (size_t i = 0; i < g_bots.size() && i < g_botAiStatus.size(); ++i)
+        {
+            y += 16;
+            Text(dc, 10, y, dim, L"  bot P%d: %ls", g_bots[i]->MyIndex(), ToWide(g_botAiStatus[i].c_str(), 96).c_str());
+        }
+        y += 16;
     }
     Text(dc, 10, y, dim, L"Snapshots/s %d (%d B each)   In %.1f KB/s, %.1f KB total   Out %.1f KB   Inputs %lld   Zoom %.2f",
          g_snapshotsPerSec, g_me->LastSnapshotBytes(), g_bytesPerSec / 1024.0, g_me->BytesIn() / 1024.0,
@@ -719,7 +776,7 @@ void DrawHud(HDC dc, const View &v)
 
     Text(dc, 10, v.h - 22, dim,
          L"WASD move | Mouse aim, LMB fire | R reload | E interact | Q item | Wheel zoom, Home reset | "
-         L"V sight | F2 packet tester | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
+         L"P autopilot | V sight | F2 packet tester | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
 }
 
 void DrawLobby(HDC dc, const View &v)
@@ -868,6 +925,11 @@ void OnKeyDown(WPARAM key)
     case 'V':
         g_showSight = !g_showSight;
         break;
+    case 'P':
+        g_autopilot = !g_autopilot;
+        g_myBrain.reset();
+        std::printf("[ai] autopilot %s\n", g_autopilot ? "on: all 4 clear the game" : "off: bots escort you");
+        break;
     default:
         break;
     }
@@ -937,6 +999,8 @@ bool ParseArgs(int argc, char **argv)
             g_cfg.bots = (std::max)(0, (std::min)(MAX_NUM_PLAYER - 1, std::atoi(v)));
         else if (a == "--tester")
             g_cfg.open_tester = true;
+        else if (a == "--autopilot")
+            g_cfg.autopilot = true;
         else if (a == "--map" && (v = next()))
             g_cfg.map_path = v;
         else if (a == "--weapon" && (v = next()))
@@ -947,7 +1011,7 @@ bool ParseArgs(int argc, char **argv)
         else
         {
             std::printf("usage: TestClient2D [--ip 127.0.0.1] [--port 9000] [--name tester] [--bots 0-3] "
-                        "[--weapon rifle|sniper|shotgun] [--map path/to/boby_map.json] [--tester]\n");
+                        "[--weapon rifle|sniper|shotgun] [--map path/to/boby_map.json] [--tester] [--autopilot]\n");
             return false;
         }
     }
@@ -985,6 +1049,9 @@ int main(int argc, char **argv)
     g_aimPen = CreatePen(PS_DOT, 1, RGB(200, 200, 200));
     g_lavaBrush = CreateHatchBrush(HS_DIAGCROSS, RGB(255, 110, 20));
     LoadTerrain();
+    if (g_map.Loaded())
+        g_aiReady = g_aiKnowledge.Build(g_map.World());
+    g_autopilot = g_cfg.autopilot;
 
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"BOBY Test Client 2D", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                              CW_USEDEFAULT, 1200, 900, nullptr, nullptr, inst, nullptr);

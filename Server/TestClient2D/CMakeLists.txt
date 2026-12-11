@@ -13,7 +13,7 @@ endif()
 
 if(WIN32)
     # 2D 테스트 클라이언트 (콘솔 창에 로그 출력)
-    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h MapView.h PacketLog.h PacketTesterWindow.h)
+    add_executable(TestClient2D TestClient2D.cpp GameSession.h ProtocolShim.h MapView.h PacketLog.h PacketTesterWindow.h PlayerAI.h)
     target_link_libraries(TestClient2D PRIVATE ws2_32 gdi32 user32)
 
     # 실제 서버에 봇 4개로 접속해서 맵 로직을 확인하는 스모크 테스트 (CI 에서 TCPServer.exe 와 함께 실행)
@@ -25,6 +25,11 @@ if(WIN32)
     add_executable(ServerLifecycleTest Tests/ServerLifecycleTest.cpp)
     target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
+
+    # 플레이어 AI 4명이 실제 서버에서 게임을 끝까지 깨는지 (--escort: 리더 1명 + 엄호 3명)
+    add_executable(AutoPlayTest Tests/AutoPlayTest.cpp)
+    target_include_directories(AutoPlayTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(AutoPlayTest PRIVATE ws2_32)
 
     # 남용 방지: 로그인 시간 제한, 패킷 도배, IP 당 접속 수
     add_executable(ServerAbuseTest Tests/ServerAbuseTest.cpp)
@@ -56,6 +61,11 @@ else()
     target_link_libraries(DBWorkerTest PRIVATE Threads::Threads)
     target_compile_options(DBWorkerTest PRIVATE -UNDEBUG)
     add_test(NAME DBWorkerTest COMMAND DBWorkerTest)
+
+    # 플레이어 AI 플레이 테스트 (서버가 필요해서 빌드만 확인)
+    add_executable(AutoPlayTest Tests/AutoPlayTest.cpp)
+    target_include_directories(AutoPlayTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(AutoPlayTest PRIVATE Threads::Threads)
 
     # 부하 테스트 도구 (서버가 필요해서 ctest 에는 넣지 않고 빌드만 확인)
     add_executable(LoadTest Tests/LoadTest.cpp)
