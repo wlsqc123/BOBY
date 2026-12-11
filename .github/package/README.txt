@@ -29,6 +29,7 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    - 이동 WASD, 조준/사격 마우스, 재장전 R, 확대/축소 휠, 종료 Esc
    - 옵션: TestClient2D.exe --ip 127.0.0.1 --port 9000 --name me --bots 3 --weapon rifle|sniper|shotgun [--tester]
    - V: 몬스터 감지 범위 표시, F2: 패킷 테스터 창
+   - 봇 3개는 AI 가 조종해서 나를 따라다니며 엄호합니다. P 를 누르면 내 캐릭터도 AI 가 조종해 4명이 알아서 클리어합니다 (--autopilot)
 
 패킷 테스터 (TestClient2D 에서 F2, 또는 --tester 로 시작)
 ------------------------------------------------------
