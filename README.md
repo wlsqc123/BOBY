@@ -21,6 +21,7 @@
 | 게임 중 서버 → 클라이언트 패킷 | 입력마다 2,840 B (보낸 사람에게만) | 30Hz 스냅샷 **244 B** (방 전체), 클라이언트당 약 10 KB/s |
 | 한 서버가 기준(틱 16.7ms) 안에서 버틴 인원 | 1,000~1,400명 (틱 스레드 1개) | **2,000명 이상** (틱 스레드 3개, 2,000명에서 틱 평균 9ms) |
 | 같은 인원(1,000명)의 서버 틱 평균 | 9.8 ms | **4.4 ms** |
+| 틱을 구간별로 재서 찾은 병목 (틱의 73% 가 WSASend) → 송신 스레드 분리. 같은 실행 비교 | 3,000명, 3,000명에서 틱 9.0 ms | **3,600명, 3,000명에서 틱 1.2 ms** |
 | 입력 지연 (입력 → 반영된 스냅샷, 400명) | p50 46 ms / p99 63 ms | **p50 24 ms / p99 43 ms** |
 | 느린 DB(쿼리 300ms)에서 로그인 | 워커 스레드가 DB 응답을 기다림 | **로비 입장 4 ms**, 기록은 DB 스레드가 1.2초 뒤에 채움 |
 | 워커 / 틱 스레드 데이터 경합 (ThreadSanitizer) | 13~14건 | **0건** |
@@ -91,7 +92,7 @@ server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-u
 testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 ```
 
-주요 서버 옵션: `--tick-threads N`, `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
+주요 서버 옵션: `--tick-threads N`, `--send-threads N` (기본 2), `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
 전체 목록과 3D 클라이언트 실행 방법은 `.github/package/README.txt` (zip 안의 README) 에 있습니다.
 
 ### 직접 빌드
@@ -115,7 +116,7 @@ testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 | 크래시 덤프 | 일부러 크래시시켜 덤프와 로그가 남는지 (Release / Debug) |
 | DB 테스트 | 느린 DB 에서도 로그인이 멈추지 않는지, 실제 SQL Server(LocalDB) 저장 → 서버 재시작 후에도 남는지 |
 | AI 플레이 | AI 4명이 게임을 끝까지 클리어, 리더 + 엄호 AI 3명으로도 클리어 |
-| 부하 / 스트레스 | 400명 60초, 200명씩 상한 없이 (틱 스레드 1개는 2,000명까지 비교). 결과 표는 실행 요약, 그래프 HTML 은 아티팩트 |
+| 부하 / 스트레스 | 400명 60초, 200명씩 상한 없이 (송신 스레드 없이 같은 테스트로 비교). 결과 표와 틱 구간별 시간은 실행 요약, 그래프 HTML 은 아티팩트 |
 | Linux | 링 버퍼(퍼즈), 맵·물리·길찾기, 게임 상태 조립, 세션, DB 스레드, 패킷 로그 단위 테스트 |
 
 ## 폴더
