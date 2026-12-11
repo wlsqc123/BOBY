@@ -130,6 +130,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
         WSAOVERLAPPED *over = nullptr;
 
         BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, INFINITE);
+        ++g_stats.completions;
         if (over == nullptr)
         {
             // 완료된 작업 없이 실패 (IOCP 자체 오류)
@@ -226,7 +227,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                 ++g_stats.sendFailures;
             if (FALSE == ret && arr_player[key].m_socket == ex_over->m_csocket)
                 disconnect(key);
-            delete ex_over;
+            ReleaseSendOver(ex_over);
             break;
         }
         case OP_ACCEPT:
@@ -262,6 +263,11 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                     ++ipConnections_[ip];
                     arr_player[c_id].peerIp = ip;
                     CreateIoCompletionPort(reinterpret_cast<HANDLE>(arr_player[c_id].m_socket), h_iocp, c_id, 0);
+                    arr_player[c_id].skipIocpOnSuccess =
+                        skipCompletionOnSuccess &&
+                        SetFileCompletionNotificationModes(reinterpret_cast<HANDLE>(arr_player[c_id].m_socket),
+                                                           FILE_SKIP_COMPLETION_PORT_ON_SUCCESS |
+                                                               FILE_SKIP_SET_EVENT_ON_HANDLE) != FALSE;
                     do_recv(c_id);
                 }
                 else
@@ -364,6 +370,15 @@ void LobbyMgr::do_recv(int key)
     arr_player[key].m_recvPending = true;
     int ret = WSARecv(arr_player[key].m_socket, arr_player[key].m_recv_over.m_wsabuf, buf_count,
                       nullptr, &r_flag, &arr_player[key].m_recv_over.m_over, nullptr);
+    if (0 == ret && arr_player[key].skipIocpOnSuccess)
+    {
+        // 바로 받았고 통지가 오지 않는 소켓: 받은 양을 읽어 같은 처리 경로(OP_RECV)로 직접 넣는다.
+        // (수신은 송신보다 드물어서 통지를 아끼기보다 처리 경로를 하나로 둔다)
+        DWORD bytes = 0, flags = 0;
+        WSAGetOverlappedResult(arr_player[key].m_socket, &arr_player[key].m_recv_over.m_over, &bytes, FALSE, &flags);
+        PostQueuedCompletionStatus(iocp_, bytes, static_cast<ULONG_PTR>(key), &arr_player[key].m_recv_over.m_over);
+        return;
+    }
     if (0 != ret)
     {
         int err_no = WSAGetLastError();
@@ -408,7 +423,7 @@ void LobbyMgr::SendLoop(int index)
         for (SendJob &job : batch)
         {
             max_delay = (std::max)(max_delay, chrono::duration<double, std::milli>(start - job.queuedAt).count());
-            do_send(job.playerId, job.bytes.data(), job.serial);
+            do_send(job.playerId, job.bytes.data(), job.serial, static_cast<int>(job.bytes.size()));
         }
         g_stats.RecordSendBatch(chrono::duration<double, std::milli>(chrono::steady_clock::now() - start).count(),
                                 max_delay, static_cast<int>(batch.size()));
@@ -416,7 +431,36 @@ void LobbyMgr::SendLoop(int index)
     }
 }
 
-void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial)
+EX_OVER *LobbyMgr::AcquireSendOver()
+{
+    if (sendPool)
+    {
+        std::lock_guard<std::mutex> lg(sendPoolLock_);
+        if (!sendPool_.empty())
+        {
+            EX_OVER *o = sendPool_.back();
+            sendPool_.pop_back();
+            return o;
+        }
+    }
+    return new EX_OVER;
+}
+
+void LobbyMgr::ReleaseSendOver(EX_OVER *over)
+{
+    if (sendPool)
+    {
+        std::lock_guard<std::mutex> lg(sendPoolLock_);
+        if (sendPool_.size() < 65536) // 순간적으로 많이 쌓였던 만큼만 보관 (최대 약 270 MB 가 되지 않게)
+        {
+            sendPool_.push_back(over);
+            return;
+        }
+    }
+    delete over;
+}
+
+void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial, int len)
 {
     // 워커 스레드(로비)와 AI 스레드(게임 패킷)가 모두 부른다. 상태 확인과 WSASend 를 플레이어 락 안에서 해서
     // disconnect 가 소켓을 닫는 것과 겹치지 않게 한다 (WSASend 는 겹친 I/O 라 바로 돌아온다).
@@ -428,8 +472,10 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial)
     if (expected_serial != kAnySerial && arr_player[p_id].connSerial != expected_serial)
         return; // 큐에 있는 동안 끊기고 다른 접속자가 이 슬롯을 받았다
 
-    int p_size = reinterpret_cast<int *>(p)[0];
-    auto s_over = new EX_OVER;
+    const int p_size = len >= 0 ? len : reinterpret_cast<int *>(p)[0];
+    if (p_size <= 0 || p_size > MAX_BUFFER)
+        return;
+    EX_OVER *s_over = AcquireSendOver();
     s_over->m_op = OP_SEND;
     s_over->m_csocket = arr_player[p_id].m_socket; // 완료 통지가 올 때 같은 연결인지 확인용
     memset(&s_over->m_over, 0, sizeof(s_over->m_over));
@@ -443,8 +489,16 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial)
     t_wsaSendMs += chrono::duration<double, std::milli>(chrono::steady_clock::now() - wsa_start).count();
     if (0 == ret || WSA_IO_PENDING == WSAGetLastError())
     {
-        ++g_stats.packetsOut;
+        ++g_stats.packetsOut; // WSASend 호출 수 (여러 패킷을 붙였으면 한 번)
         g_stats.bytesOut += p_size;
+    }
+    if (0 == ret && arr_player[p_id].skipIocpOnSuccess)
+    {
+        // 바로 끝났고 IOCP 통지가 오지 않는다: 완료 처리를 여기서
+        --g_stats.sendsPending;
+        ++g_stats.sendsInline;
+        ReleaseSendOver(s_over);
+        return;
     }
     if (0 != ret)
     {
@@ -455,7 +509,7 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial)
             ++g_stats.sendFailures;
             // 바로 실패하면 완료 통지가 오지 않으므로 여기서 지운다.
             // 정리(disconnect)는 워커 스레드에서만 한다 (틱 스레드에서 방 목록을 고치지 않게): 워커에게 넘긴다.
-            delete s_over;
+            ReleaseSendOver(s_over);
             display_error("WSASend", err_no);
             request_disconnect(p_id, arr_player[p_id].connSerial, "send failed");
         }
@@ -774,7 +828,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
             else
             {
                 for (auto &packet : packets)
-                    do_send(packet.playerId, packet.bytes.data());
+                    do_send(packet.playerId, packet.bytes.data(), kAnySerial, static_cast<int>(packet.bytes.size()));
             }
             send_ms += chrono::duration<double, std::milli>(chrono::steady_clock::now() - send_start).count();
         }

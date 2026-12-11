@@ -138,6 +138,9 @@ public:
         std::vector<unsigned char> bytes;
     };
     std::vector<Outgoing> Tick(TickPhases *phases = nullptr); // phases: 구간별 시간을 더한다 (계측)
+    // 켜면 한 틱에 한 플레이어에게 가는 패킷(이벤트 + 스냅샷)을 한 버퍼로 붙여 WSASend 를 한 번만 부르게 한다
+    static bool mergePackets;
+    static std::atomic<long long> packetsQueued; // 플레이어에게 보낸 게임 패킷 수 (합치기 전, 계측)
     void Update(); // 게임 로직 한 틱 (테스트용, Tick 이 안에서 부른다)
     void TracePlayer(int n_id);
     void AttackPlayer(int n_id);

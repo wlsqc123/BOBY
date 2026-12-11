@@ -64,7 +64,16 @@ public:
     void do_recv(int key);
     // expected_serial: 그 접속이 아직 같을 때만 보낸다 (송신 큐에 있는 동안 슬롯이 새 접속자에게 넘어갈 수 있어서)
     static constexpr unsigned int kAnySerial = 0xffffffffu;
-    void do_send(int p_id, void *p, unsigned int expected_serial = kAnySerial);
+    // len: 보낼 바이트 수 (-1 이면 패킷 헤더의 size). 여러 패킷을 붙인 버퍼도 보낼 수 있다
+    void do_send(int p_id, void *p, unsigned int expected_serial = kAnySerial, int len = -1);
+
+    // 송신 최적화 (--legacy-send 로 모두 끔, CI 에서 같은 커밋으로 비교)
+    //  - 틱마다 플레이어별로 패킷을 붙여 WSASend 한 번 (GameMgr::mergePackets)
+    //  - 송신 버퍼(EX_OVER, 4 KB) 를 new/delete 대신 풀에서 재사용
+    //  - FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: 바로 끝난 송신은 IOCP 완료 통지를 만들지 않는다
+    //    (대부분의 WSASend 는 바로 끝나므로 워커 스레드가 처리할 통지가 크게 준다)
+    bool sendPool = true;
+    bool skipCompletionOnSuccess = true;
 
     // 송신 스레드: 틱 스레드가 만든 게임 패킷을 큐로 넘겨받아 WSASend 를 대신 부른다.
     // 계측(서버 틱 구간별 시간)에서 WSASend 가 틱의 70% 이상이라, 이걸 틱 밖으로 빼서 틱은 게임 로직만 하게 한다.
@@ -110,6 +119,10 @@ private:
         std::vector<SendJob> jobs;
     };
     std::unique_ptr<SendQueue[]> sendQueues_;
+    std::mutex sendPoolLock_;
+    std::vector<EX_OVER *> sendPool_;
+    EX_OVER *AcquireSendOver();
+    void ReleaseSendOver(EX_OVER *over);
     std::vector<std::thread> senders_;
     void SendLoop(int index);
 

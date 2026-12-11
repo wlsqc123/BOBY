@@ -146,6 +146,8 @@ constexpr float kMaxShotBudget = 2.f;   // 사격 여유분 (네트워크 지연
 } // namespace
 
 bool GameMgr::cheatsEnabled = false;
+bool GameMgr::mergePackets = true;
+std::atomic<long long> GameMgr::packetsQueued{0};
 
 const mapdata::World &GameMgr::SharedWorld()
 {
@@ -1781,17 +1783,32 @@ std::vector<GameMgr::Outgoing> GameMgr::Tick(TickPhases *phases)
     if (phases)
         phases->snapshot += MsSince(mark);
 
-    // 받을 사람을 지금 정한다 (나간 플레이어의 슬롯은 새 접속자가 받았을 수 있으므로 건너뜀)
-    for (auto &q : outbox_)
+    // 받을 사람을 지금 정한다 (나간 플레이어의 슬롯은 새 접속자가 받았을 수 있으므로 건너뜀).
+    // mergePackets: 한 플레이어에게 가는 이번 틱의 패킷을 MAX_BUFFER 안에서 한 버퍼로 붙인다 (TCP 라 받는 쪽은 그대로 나눠 읽음)
+    long long queued = 0;
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
     {
-        for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+        if (!playerActive_[slot])
+            continue;
+        int current = -1; // out 안에서 이 플레이어의 마지막 버퍼
+        for (auto &q : outbox_)
         {
-            if (!playerActive_[slot] || (q.slot >= 0 && q.slot != slot))
+            if (q.slot >= 0 && q.slot != slot)
                 continue;
+            ++queued;
+            if (mergePackets && current >= 0 &&
+                out[static_cast<size_t>(current)].bytes.size() + q.bytes.size() <= static_cast<size_t>(MAX_BUFFER))
+            {
+                auto &b = out[static_cast<size_t>(current)].bytes;
+                b.insert(b.end(), q.bytes.begin(), q.bytes.end());
+                continue;
+            }
             out.push_back(Outgoing{playerIds[slot], q.bytes});
+            current = static_cast<int>(out.size()) - 1;
         }
     }
     outbox_.clear();
+    packetsQueued += queued;
     if (phases)
         phases->fanout += MsSince(mark);
     return out;

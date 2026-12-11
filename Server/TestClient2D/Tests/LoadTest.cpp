@@ -346,6 +346,7 @@ struct ServerRow
     bool hasPhases = false;
     double phases[dash::kPhases] = {}; // 틱 한 번의 구간별 평균 ms (서버 CSV 의 ph_* 열)
     double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 (서버 CSV 에 있을 때)
+    double gamePackets = -1, wsaSends = 0, completions = 0; // 초당 게임 패킷, WSASend 호출, IOCP 통지
 };
 
 // 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
@@ -408,6 +409,12 @@ public:
                 r.sendBusyPct = std::atof(c[29].c_str());
                 r.sendDelayMax = std::atof(c[30].c_str());
             }
+            if (c.size() >= 35)
+            {
+                r.gamePackets = std::atof(c[31].c_str());
+                r.wsaSends = std::atof(c[32].c_str());
+                r.completions = std::atof(c[34].c_str());
+            }
             rows.push_back(r);
         }
     }
@@ -431,6 +438,7 @@ struct StepResult
     bool hasPhases = false;
     double phases[dash::kPhases] = {};
     double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 사용률 (단계 최대), 큐 대기 최대
+    double gamePackets = -1, wsaSends = 0, completions = 0; // 초당 (단계 평균)
     std::string broken; // 넘은 기준 (비어 있으면 통과)
 };
 
@@ -481,6 +489,12 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
                 r.phases[i] += row.phases[i] * row.ticks; // 틱 수로 가중 평균
             phase_ticks += row.ticks;
         }
+        if (row.gamePackets >= 0)
+        {
+            r.gamePackets = (r.gamePackets < 0 ? 0 : r.gamePackets) + row.gamePackets;
+            r.wsaSends += row.wsaSends;
+            r.completions += row.completions;
+        }
         if (row.sendBusyPct >= 0)
         {
             r.sendBusyPct = (std::max)(r.sendBusyPct, row.sendBusyPct);
@@ -497,6 +511,12 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
     if (n == 0)
         return;
     r.hasServer = true;
+    if (r.gamePackets >= 0)
+    {
+        r.gamePackets /= n;
+        r.wsaSends /= n;
+        r.completions /= n;
+    }
     for (int i = 0; i < dash::kPhases && phase_ticks > 0; ++i)
         r.phases[i] /= phase_ticks;
     r.overrunPercent = r.ticks > 0 ? 100.0 * r.overruns / r.ticks : 0.0;
@@ -964,6 +984,9 @@ int main(int argc, char **argv)
         std::printf(" | tick avg %.3f ms", r.tickAvg);
         if (r.sendBusyPct >= 0)
             std::printf(" | send threads busy max %.0f%%, queue delay max %.2f ms", r.sendBusyPct, r.sendDelayMax);
+        if (r.gamePackets >= 0)
+            std::printf(" | game packets %.0f/s, WSASend %.0f/s, IOCP completions %.0f/s", r.gamePackets, r.wsaSends,
+                        r.completions);
         std::printf("\n");
     }
     if (!g_cfg.report.empty())
@@ -986,8 +1009,9 @@ int main(int argc, char **argv)
                 std::fprintf(f, "\n#### Server tick by part (average ms per tick per tick thread)\n\n| clients |");
                 for (int i = 0; i < dash::kPhases; ++i)
                     std::fprintf(f, " %s |", dash::kPhaseNames[i]);
-                std::fprintf(f, " sum | tick avg | send threads busy (max) | send queue delay max ms |\n|---|");
-                for (int i = 0; i < dash::kPhases + 4; ++i)
+                std::fprintf(f, " sum | tick avg | send threads busy (max) | send queue delay max ms | game packets/s | "
+                                "WSASend/s | IOCP completions/s |\n|---|");
+                for (int i = 0; i < dash::kPhases + 7; ++i)
                     std::fprintf(f, "---|");
                 std::fprintf(f, "\n");
                 for (const auto &r : results)
@@ -1003,9 +1027,13 @@ int main(int argc, char **argv)
                     }
                     std::fprintf(f, " %.3f | %.3f |", sum, r.tickAvg);
                     if (r.sendBusyPct >= 0)
-                        std::fprintf(f, " %.0f%% | %.2f |\n", r.sendBusyPct, r.sendDelayMax);
+                        std::fprintf(f, " %.0f%% | %.2f |", r.sendBusyPct, r.sendDelayMax);
                     else
-                        std::fprintf(f, " - | - |\n");
+                        std::fprintf(f, " - | - |");
+                    if (r.gamePackets >= 0)
+                        std::fprintf(f, " %.0f | %.0f | %.0f |\n", r.gamePackets, r.wsaSends, r.completions);
+                    else
+                        std::fprintf(f, " - | - | - |\n");
                 }
             }
             std::fclose(f);

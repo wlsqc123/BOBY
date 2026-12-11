@@ -51,6 +51,9 @@ public:
     std::atomic<long long> sendsPending{0}; // WSASend 를 걸고 아직 완료 통지가 오지 않은 수 (= 살아 있는 송신 버퍼)
     std::atomic<long long> accepts{0}, disconnects{0}, rejectedFull{0};
     std::atomic<long long> floodKicks{0}, loginTimeouts{0}, ipRejected{0}; // 남용 방지로 끊은 수
+    std::atomic<long long> sendsInline{0};  // 바로 끝나서 IOCP 통지 없이 처리한 WSASend
+    std::atomic<long long> completions{0};  // 워커 스레드가 꺼낸 IOCP 통지 수
+    std::atomic<long long> *gamePackets = nullptr; // 합치기 전 게임 패킷 수 (main 이 GameMgr::packetsQueued 를 연결)
 
     // ---- 설정 (main 에서 스레드를 만들기 전에)
     int reportSeconds = 5;   // 콘솔 출력 간격
@@ -134,6 +137,10 @@ public:
         s.packetsOut = Rate(packetsOut, prevPacketsOut_, secs);
         s.kbOut = Rate(bytesOut, prevBytesOut_, secs) / 1024.0;
         s.pending = sendsPending.load();
+        s.wsaSendsPerSec = s.packetsOut;
+        s.inlinePerSec = Rate(sendsInline, prevInline_, secs);
+        s.completionsPerSec = Rate(completions, prevCompletions_, secs);
+        s.gamePacketsPerSec = gamePackets ? Rate(*gamePackets, prevGamePackets_, secs) : 0.0;
         s.db = sample_db();
         s.dbDonePerSec = (s.db.done - prevDbDone_) / secs;
         prevDbDone_ = s.db.done;
@@ -165,6 +172,11 @@ public:
                         reportPhases_.snapshot / n, reportPhases_.fanout / n, reportPhases_.sendPrep / n,
                         reportPhases_.wsaSend / n, sendThreads, worst_.sendBusyPct, worst_.sendDelayMax);
             reportPhases_ = TickPhases();
+            std::printf("[stats] send: game packets %.0f/s, WSASend %.0f/s (%.2f packets per call), done at once %.0f/s, "
+                        "IOCP completions %.0f/s\n",
+                        s.gamePacketsPerSec, s.wsaSendsPerSec,
+                        s.wsaSendsPerSec > 0 ? s.gamePacketsPerSec / s.wsaSendsPerSec : 0.0, s.inlinePerSec,
+                        s.completionsPerSec);
             std::fflush(stdout);
             secondsSinceReport_ = 0;
             worst_ = Snapshot();
@@ -187,6 +199,7 @@ private:
         double dbDonePerSec = 0;
         TickPhases phases; // 틱 한 번 평균
         double sendBusyPct = 0, sendDelayMax = 0; // 송신 스레드 사용률 (평균), 큐 대기 최대
+        double wsaSendsPerSec = 0, inlinePerSec = 0, completionsPerSec = 0, gamePacketsPerSec = 0;
     };
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
@@ -233,7 +246,8 @@ private:
         std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
                            "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
-                           "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms\n");
+                           "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms,game_packets_s,wsasend_s,send_inline_s,"
+                           "iocp_completions_s\n");
         std::fflush(csv_);
     }
 
@@ -246,13 +260,14 @@ private:
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
         std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
-                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f\n",
+                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
                      s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks, s.phases.lockWait, s.phases.monsters,
-                     s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax);
+                     s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax, s.gamePacketsPerSec,
+                     s.wsaSendsPerSec, s.inlinePerSec, s.completionsPerSec);
         std::fflush(csv_);
     }
 
@@ -263,6 +278,7 @@ private:
     std::mutex sendLock_;
     double sendBusyMs_ = 0, sendDelayMax_ = 0;
     long long sendJobs_ = 0;
+    long long prevInline_ = 0, prevCompletions_ = 0, prevGamePackets_ = 0;
     int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;
     std::chrono::steady_clock::time_point start_, lastSecond_;

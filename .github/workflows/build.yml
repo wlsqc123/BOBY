@@ -196,14 +196,14 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress-dashboard.html --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
 
-      # 비교용 (같은 커밋, 같은 러너): 송신 스레드 없이 틱 스레드가 WSASend 까지 직접 하는 예전 경로
-      - name: Stress test baseline (no send threads)
+      # 비교용 (같은 커밋, 같은 러너): 송신 최적화(패킷 합치기, 버퍼 풀, IOCP 통지 생략) 없이 같은 테스트
+      - name: Stress test baseline (legacy send)
         id: stress_single
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 30
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (no send threads)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --send-threads 0 --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress1-dashboard.html --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (legacy send)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --legacy-send --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress1-dashboard.html --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.load.outcome != 'skipped'
@@ -277,7 +277,7 @@ jobs:
             'AiEscort'     = '${{ steps.aiescort.outcome }}'
             'CrashDump'    = '${{ steps.crash.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
-            'StressNoSendThreads' = '${{ steps.stress_single.outcome }}'
+            'StressLegacySend' = '${{ steps.stress_single.outcome }}'
           }
           # 스트레스 테스트는 한계를 찾는 용도라 실패로 치지 않는다 (결과 표만 남김)
           $failed = @($results.GetEnumerator() | Where-Object { $_.Key -notlike 'Stress*' -and $_.Value -ne 'success' })

@@ -127,6 +127,8 @@ struct Player
 
     EX_OVER m_recv_over;                    // 수신용 OVERLAPPED (데이터는 m_recv_ring 에 받음)
     bool m_recvPending = false;             // WSARecv 를 걸어 두고 완료 통지를 기다리는 중 (워커 스레드만 사용)
+    // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 를 켠 소켓: 바로 끝난 WSASend / WSARecv 는 IOCP 통지가 오지 않는다
+    std::atomic<bool> skipIocpOnSuccess{false};
     RecvRingBuffer<MAX_BUFFER> m_recv_ring; // 수신 링 버퍼
 
     ////////

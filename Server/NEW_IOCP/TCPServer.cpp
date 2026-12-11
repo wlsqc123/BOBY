@@ -45,6 +45,7 @@ int main(int argc, char *argv[])
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
     //  --send-threads N : 게임 패킷의 WSASend 를 맡을 스레드 수 (기본 2, 0 이면 틱 스레드가 직접 보냄)
+    //  --legacy-send    : 송신 최적화(틱마다 플레이어별 패킷 합치기, 송신 버퍼 풀, 바로 끝난 송신의 IOCP 통지 생략)를 끈다 (비교용)
     //  --max-users N    : 동시 접속 상한 (기본 5000, 방은 N / 4 개). 플레이어 하나에 약 9 KB
     int port = SERVERPORT;
     const unsigned cores = thread::hardware_concurrency();
@@ -79,6 +80,12 @@ int main(int argc, char *argv[])
             lobby_mgr.loginTimeoutSec = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--max-conn-per-ip" && has_value)
             lobby_mgr.maxConnPerIp = (std::max)(0, atoi(argv[++i]));
+        else if (arg == "--legacy-send")
+        {
+            GameMgr::mergePackets = false;
+            lobby_mgr.sendPool = false;
+            lobby_mgr.skipCompletionOnSuccess = false;
+        }
         else if (arg == "--send-threads" && has_value)
             send_threads = (std::max)(0, (std::min)(16, atoi(argv[++i])));
         else if (arg == "--max-users" && has_value)
@@ -91,7 +98,7 @@ int main(int argc, char *argv[])
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N] [--legacy-send]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -113,6 +120,10 @@ int main(int argc, char *argv[])
              lobby_mgr.maxPacketsPerSec, lobby_mgr.loginTimeoutSec, lobby_mgr.maxConnPerIp);
     g_stats.tickThreads = tick_threads;
     g_stats.sendThreads = send_threads;
+    g_stats.gamePackets = &GameMgr::packetsQueued;
+    LOG_INFO("send: %d send thread(s), merge per player %s, buffer pool %s, skip IOCP on success %s", send_threads,
+             GameMgr::mergePackets ? "on" : "off", lobby_mgr.sendPool ? "on" : "off",
+             lobby_mgr.skipCompletionOnSuccess ? "on" : "off");
     lobby_mgr.sendThreads = send_threads;
     if (GameMgr::cheatsEnabled)
         LOG_WARN("debug cheats enabled (B/N warp, M damage)");
