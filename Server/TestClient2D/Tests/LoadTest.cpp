@@ -345,6 +345,7 @@ struct ServerRow
     double tickAvg = 0, tickP99 = 0, tickMax = 0, overruns = 0, kbOut = 0, pending = 0, ticks = 0;
     bool hasPhases = false;
     double phases[dash::kPhases] = {}; // 틱 한 번의 구간별 평균 ms (서버 CSV 의 ph_* 열)
+    double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 (서버 CSV 에 있을 때)
 };
 
 // 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
@@ -402,6 +403,11 @@ public:
                 for (int i = 0; i < dash::kPhases; ++i)
                     r.phases[i] = std::atof(c[22 + static_cast<size_t>(i)].c_str());
             }
+            if (c.size() >= 31)
+            {
+                r.sendBusyPct = std::atof(c[29].c_str());
+                r.sendDelayMax = std::atof(c[30].c_str());
+            }
             rows.push_back(r);
         }
     }
@@ -424,6 +430,7 @@ struct StepResult
     double overrunPercent = 0;
     bool hasPhases = false;
     double phases[dash::kPhases] = {};
+    double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 사용률 (단계 최대), 큐 대기 최대
     std::string broken; // 넘은 기준 (비어 있으면 통과)
 };
 
@@ -473,6 +480,11 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
             for (int i = 0; i < dash::kPhases; ++i)
                 r.phases[i] += row.phases[i] * row.ticks; // 틱 수로 가중 평균
             phase_ticks += row.ticks;
+        }
+        if (row.sendBusyPct >= 0)
+        {
+            r.sendBusyPct = (std::max)(r.sendBusyPct, row.sendBusyPct);
+            r.sendDelayMax = (std::max)(r.sendDelayMax, row.sendDelayMax);
         }
         r.tickAvg += row.tickAvg;
         r.tickP99 = (std::max)(r.tickP99, row.tickP99);
@@ -949,7 +961,10 @@ int main(int argc, char **argv)
         std::printf("[phases] %d clients:", r.target);
         for (int i = 0; i < dash::kPhases; ++i)
             std::printf(" %s %.3f%s", dash::kPhaseNames[i], r.phases[i], i + 1 < dash::kPhases ? "," : "");
-        std::printf(" | tick avg %.3f ms\n", r.tickAvg);
+        std::printf(" | tick avg %.3f ms", r.tickAvg);
+        if (r.sendBusyPct >= 0)
+            std::printf(" | send threads busy max %.0f%%, queue delay max %.2f ms", r.sendBusyPct, r.sendDelayMax);
+        std::printf("\n");
     }
     if (!g_cfg.report.empty())
     {
@@ -971,8 +986,8 @@ int main(int argc, char **argv)
                 std::fprintf(f, "\n#### Server tick by part (average ms per tick per tick thread)\n\n| clients |");
                 for (int i = 0; i < dash::kPhases; ++i)
                     std::fprintf(f, " %s |", dash::kPhaseNames[i]);
-                std::fprintf(f, " sum | tick avg |\n|---|");
-                for (int i = 0; i < dash::kPhases + 2; ++i)
+                std::fprintf(f, " sum | tick avg | send threads busy (max) | send queue delay max ms |\n|---|");
+                for (int i = 0; i < dash::kPhases + 4; ++i)
                     std::fprintf(f, "---|");
                 std::fprintf(f, "\n");
                 for (const auto &r : results)
@@ -986,7 +1001,11 @@ int main(int argc, char **argv)
                         sum += r.phases[i];
                         std::fprintf(f, " %.3f |", r.phases[i]);
                     }
-                    std::fprintf(f, " %.3f | %.3f |\n", sum, r.tickAvg);
+                    std::fprintf(f, " %.3f | %.3f |", sum, r.tickAvg);
+                    if (r.sendBusyPct >= 0)
+                        std::fprintf(f, " %.0f%% | %.2f |\n", r.sendBusyPct, r.sendDelayMax);
+                    else
+                        std::fprintf(f, " - | - |\n");
                 }
             }
             std::fclose(f);

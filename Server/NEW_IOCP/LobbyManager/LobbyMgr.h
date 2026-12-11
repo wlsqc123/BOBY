@@ -1,6 +1,8 @@
 #pragma once
 #include "../GameManager/GameMgr.h"
 #include "../DB/DBWorker.h"
+#include <condition_variable>
+#include <thread>
 #include <unordered_map>
 
 #define SERVERIP	"127.0.0.1"
@@ -60,7 +62,15 @@ public:
     void g_worker(HANDLE h_iocp, SOCKET l_socket);
 
     void do_recv(int key);
-    void do_send(int p_id, void *p);
+    // expected_serial: 그 접속이 아직 같을 때만 보낸다 (송신 큐에 있는 동안 슬롯이 새 접속자에게 넘어갈 수 있어서)
+    static constexpr unsigned int kAnySerial = 0xffffffffu;
+    void do_send(int p_id, void *p, unsigned int expected_serial = kAnySerial);
+
+    // 송신 스레드: 틱 스레드가 만든 게임 패킷을 큐로 넘겨받아 WSASend 를 대신 부른다.
+    // 계측(서버 틱 구간별 시간)에서 WSASend 가 틱의 70% 이상이라, 이걸 틱 밖으로 빼서 틱은 게임 로직만 하게 한다.
+    // 플레이어마다 같은 큐(번호 % sendThreads)로 가므로 한 플레이어의 패킷 순서는 유지된다. 0 이면 틱 스레드가 직접 보낸다.
+    int sendThreads = 2;
+    void StartSenders(); // main 에서 틱 스레드보다 먼저
     void process_packet(int p_id, unsigned char *p_buf);
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
@@ -86,6 +96,23 @@ public:
     void run_on_worker(std::function<void()> fn);
 
 private:
+    struct SendJob
+    {
+        int playerId;
+        unsigned int serial;
+        std::vector<unsigned char> bytes;
+        std::chrono::steady_clock::time_point queuedAt;
+    };
+    struct SendQueue
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<SendJob> jobs;
+    };
+    std::unique_ptr<SendQueue[]> sendQueues_;
+    std::vector<std::thread> senders_;
+    void SendLoop(int index);
+
     std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
 
 public:

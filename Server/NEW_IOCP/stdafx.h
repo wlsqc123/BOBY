@@ -164,7 +164,8 @@ struct Player
     unsigned int lastInputSeq = 0;                         // 마지막으로 반영한 입력 번호 (스냅샷으로 돌려줌)
 
     // 접속 번호: 슬롯을 새 접속자가 받을 때마다 늘린다. DB 결과처럼 늦게 오는 응답이 같은 접속의 것인지 확인한다
-    unsigned int connSerial = 0;
+    // 송신 스레드가 락 없이 읽으므로 atomic (바꾸는 것은 워커 스레드가 플레이어 락 안에서)
+    std::atomic<unsigned int> connSerial{0};
     // 남용 방지 (LobbyMgr): 접속 IP, 초당 패킷 토큰, 로그인 대기 시간
     unsigned long peerIp = 0;
     double packetTokens = 0.0;

@@ -383,7 +383,40 @@ namespace
 thread_local double t_wsaSendMs = 0;
 } // namespace
 
-void LobbyMgr::do_send(int p_id, void *p)
+void LobbyMgr::StartSenders()
+{
+    if (sendThreads <= 0)
+        return;
+    sendQueues_.reset(new SendQueue[sendThreads]);
+    for (int i = 0; i < sendThreads; ++i)
+        senders_.emplace_back([this, i] { SendLoop(i); });
+}
+
+void LobbyMgr::SendLoop(int index)
+{
+    SendQueue &q = sendQueues_[index];
+    std::vector<SendJob> batch;
+    while (true)
+    {
+        {
+            std::unique_lock<std::mutex> lk(q.m);
+            q.cv.wait(lk, [&q] { return !q.jobs.empty(); });
+            batch.swap(q.jobs);
+        }
+        const auto start = chrono::steady_clock::now();
+        double max_delay = 0;
+        for (SendJob &job : batch)
+        {
+            max_delay = (std::max)(max_delay, chrono::duration<double, std::milli>(start - job.queuedAt).count());
+            do_send(job.playerId, job.bytes.data(), job.serial);
+        }
+        g_stats.RecordSendBatch(chrono::duration<double, std::milli>(chrono::steady_clock::now() - start).count(),
+                                max_delay, static_cast<int>(batch.size()));
+        batch.clear();
+    }
+}
+
+void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial)
 {
     // 워커 스레드(로비)와 AI 스레드(게임 패킷)가 모두 부른다. 상태 확인과 WSASend 를 플레이어 락 안에서 해서
     // disconnect 가 소켓을 닫는 것과 겹치지 않게 한다 (WSASend 는 겹친 I/O 라 바로 돌아온다).
@@ -392,6 +425,8 @@ void LobbyMgr::do_send(int p_id, void *p)
     const PL_STATE state = arr_player[p_id].m_state;
     if (state == PLST_FREE || state == PLST_CLOSING)
         return;
+    if (expected_serial != kAnySerial && arr_player[p_id].connSerial != expected_serial)
+        return; // 큐에 있는 동안 끊기고 다른 접속자가 이 슬롯을 받았다
 
     int p_size = reinterpret_cast<int *>(p)[0];
     auto s_over = new EX_OVER;
@@ -712,6 +747,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
     // 스냅샷은 Tick 이 2틱마다(30Hz) 만든다. 패킷은 방 락 밖에서 보낸다 (do_send 는 플레이어 락으로 보호).
     constexpr auto kTick = chrono::microseconds(1000000 / 60);
     auto next = chrono::steady_clock::now();
+    std::vector<std::vector<SendJob>> to_send(static_cast<size_t>((std::max)(1, sendThreads)));
     while (true)
     {
         const auto tick_start = chrono::steady_clock::now();
@@ -727,9 +763,42 @@ void LobbyMgr::Update(int thread_index, int thread_count)
             ++running;
             std::vector<GameMgr::Outgoing> packets = game.Tick(&phases);
             const auto send_start = chrono::steady_clock::now();
-            for (auto &packet : packets)
-                do_send(packet.playerId, packet.bytes.data());
+            if (sendThreads > 0)
+            {
+                // 송신 스레드에게 넘긴다 (틱이 끝난 뒤 한 번에): 플레이어 번호로 큐를 고른다
+                for (auto &packet : packets)
+                    to_send[static_cast<size_t>(packet.playerId % sendThreads)].push_back(
+                        SendJob{packet.playerId, arr_player[packet.playerId].connSerial.load(),
+                                std::move(packet.bytes), send_start});
+            }
+            else
+            {
+                for (auto &packet : packets)
+                    do_send(packet.playerId, packet.bytes.data());
+            }
             send_ms += chrono::duration<double, std::milli>(chrono::steady_clock::now() - send_start).count();
+        }
+        if (sendThreads > 0)
+        {
+            const auto hand_start = chrono::steady_clock::now();
+            for (int i = 0; i < sendThreads; ++i)
+            {
+                auto &jobs = to_send[static_cast<size_t>(i)];
+                if (jobs.empty())
+                    continue;
+                {
+                    std::lock_guard<std::mutex> lg(sendQueues_[i].m);
+                    auto &dst = sendQueues_[i].jobs;
+                    if (dst.empty())
+                        dst.swap(jobs);
+                    else
+                        dst.insert(dst.end(), std::make_move_iterator(jobs.begin()),
+                                   std::make_move_iterator(jobs.end()));
+                }
+                sendQueues_[i].cv.notify_one();
+                jobs.clear();
+            }
+            send_ms += chrono::duration<double, std::milli>(chrono::steady_clock::now() - hand_start).count();
         }
         phases.wsaSend = t_wsaSendMs;
         phases.sendPrep = (std::max)(0.0, send_ms - t_wsaSendMs);

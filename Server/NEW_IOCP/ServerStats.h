@@ -68,6 +68,16 @@ public:
     }
 
     int tickThreads = 1; // 리포트에 함께 적는다
+    int sendThreads = 0;
+
+    // 송신 스레드: 한 묶음을 보내는 데 걸린 시간과, 그 묶음에서 가장 오래 큐에 있던 시간
+    void RecordSendBatch(double busy_ms, double max_delay_ms, int count)
+    {
+        std::lock_guard<std::mutex> lg(sendLock_);
+        sendBusyMs_ += busy_ms;
+        sendDelayMax_ = (std::max)(sendDelayMax_, max_delay_ms);
+        sendJobs_ += count;
+    }
 
     // DB 계측 (0번 틱 스레드가 리포트 직전에 채운다)
     struct DbSample
@@ -112,6 +122,13 @@ public:
                 s.phases[i] = s.ticks > 0 ? phaseSum_[i] / s.ticks : 0.0; // 틱 한 번 평균
             phaseSum_ = TickPhases();
         }
+        {
+            std::lock_guard<std::mutex> lg(sendLock_);
+            s.sendBusyPct = sendThreads > 0 ? 100.0 * sendBusyMs_ / (secs * 1000.0 * sendThreads) : 0.0;
+            s.sendDelayMax = sendDelayMax_;
+            sendBusyMs_ = sendDelayMax_ = 0;
+            sendJobs_ = 0;
+        }
         s.packetsIn = Rate(packetsIn, prevPacketsIn_, secs);
         s.kbIn = Rate(bytesIn, prevBytesIn_, secs) / 1024.0;
         s.packetsOut = Rate(packetsOut, prevPacketsOut_, secs);
@@ -126,6 +143,8 @@ public:
         worst_.tickMax = (std::max)(worst_.tickMax, s.tickMax);
         worst_.tickP99 = (std::max)(worst_.tickP99, s.tickP99);
         worst_.overruns += s.overruns;
+        worst_.sendBusyPct = (std::max)(worst_.sendBusyPct, s.sendBusyPct);
+        worst_.sendDelayMax = (std::max)(worst_.sendDelayMax, s.sendDelayMax);
         reportPhases_ += s.phases;
         if (++secondsSinceReport_ >= reportSeconds)
         {
@@ -141,10 +160,10 @@ public:
                         loginTimeouts.load(), ipRejected.load());
             const double n = secondsSinceReport_ > 0 ? secondsSinceReport_ : 1;
             std::printf("[stats] tick parts avg ms: lock %.3f, monsters %.3f, projectiles %.3f, snapshot %.3f, fanout %.3f, "
-                        "send %.3f + WSASend %.3f\n",
+                        "send %.3f + WSASend %.3f | send threads %d: busy max %.0f%%, queue delay max %.2f ms\n",
                         reportPhases_.lockWait / n, reportPhases_.monsters / n, reportPhases_.projectiles / n,
                         reportPhases_.snapshot / n, reportPhases_.fanout / n, reportPhases_.sendPrep / n,
-                        reportPhases_.wsaSend / n);
+                        reportPhases_.wsaSend / n, sendThreads, worst_.sendBusyPct, worst_.sendDelayMax);
             reportPhases_ = TickPhases();
             std::fflush(stdout);
             secondsSinceReport_ = 0;
@@ -167,6 +186,7 @@ private:
         DbSample db;
         double dbDonePerSec = 0;
         TickPhases phases; // 틱 한 번 평균
+        double sendBusyPct = 0, sendDelayMax = 0; // 송신 스레드 사용률 (평균), 큐 대기 최대
     };
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
@@ -213,7 +233,7 @@ private:
         std::fprintf(csv_, "unix_ms,time_s,users,rooms,tick_avg_ms,tick_p99_ms,tick_max_ms,tick_overruns,packets_in_s,kb_in_s,"
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
                            "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
-                           "ph_send_ms,ph_wsasend_ms\n");
+                           "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms\n");
         std::fflush(csv_);
     }
 
@@ -226,13 +246,13 @@ private:
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
         std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
-                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
                      s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks, s.phases.lockWait, s.phases.monsters,
-                     s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend);
+                     s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax);
         std::fflush(csv_);
     }
 
@@ -240,6 +260,9 @@ private:
     std::mutex tickLock_;
     std::vector<double> tickMs_;
     TickPhases phaseSum_, reportPhases_;
+    std::mutex sendLock_;
+    double sendBusyMs_ = 0, sendDelayMax_ = 0;
+    long long sendJobs_ = 0;
     int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;
     std::chrono::steady_clock::time_point start_, lastSecond_;

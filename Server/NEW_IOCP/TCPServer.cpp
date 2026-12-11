@@ -44,6 +44,7 @@ int main(int argc, char *argv[])
     //  --login-timeout N       : 접속 후 N 초 안에 로그인하지 않으면 끊음 (0: 없음). 기본 10
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
+    //  --send-threads N : 게임 패킷의 WSASend 를 맡을 스레드 수 (기본 2, 0 이면 틱 스레드가 직접 보냄)
     //  --max-users N    : 동시 접속 상한 (기본 5000, 방은 N / 4 개). 플레이어 하나에 약 9 KB
     int port = SERVERPORT;
     const unsigned cores = thread::hardware_concurrency();
@@ -53,6 +54,7 @@ int main(int argc, char *argv[])
     std::string log_path;
     int crash_test_seconds = 0;
     int max_users = kDefaultMaxUsers;
+    int send_threads = 2;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -77,6 +79,8 @@ int main(int argc, char *argv[])
             lobby_mgr.loginTimeoutSec = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--max-conn-per-ip" && has_value)
             lobby_mgr.maxConnPerIp = (std::max)(0, atoi(argv[++i]));
+        else if (arg == "--send-threads" && has_value)
+            send_threads = (std::max)(0, (std::min)(16, atoi(argv[++i])));
         else if (arg == "--max-users" && has_value)
             max_users = (std::max)(4, atoi(argv[++i]));
         else if (arg == "--crash-test" && has_value)
@@ -87,7 +91,7 @@ int main(int argc, char *argv[])
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -103,10 +107,13 @@ int main(int argc, char *argv[])
     }
     SetCapacity(max_users);
     lobby_mgr.AllocateRooms();
-    LOG_INFO("capacity: %d players, %d rooms; %d tick thread(s) on %u cores", MAX_USERS, MAX_ROOM, tick_threads, cores);
+    LOG_INFO("capacity: %d players, %d rooms; %d tick thread(s), %d send thread(s) on %u cores", MAX_USERS, MAX_ROOM,
+             tick_threads, send_threads, cores);
     LOG_INFO("limits: %d packets/s per connection, login timeout %d s, %d connections per IP (0 = off)",
              lobby_mgr.maxPacketsPerSec, lobby_mgr.loginTimeoutSec, lobby_mgr.maxConnPerIp);
     g_stats.tickThreads = tick_threads;
+    g_stats.sendThreads = send_threads;
+    lobby_mgr.sendThreads = send_threads;
     if (GameMgr::cheatsEnabled)
         LOG_WARN("debug cheats enabled (B/N warp, M damage)");
     if (crash_test_seconds > 0)
@@ -189,6 +196,7 @@ int main(int argc, char *argv[])
     for (int i = 0; i < 1; ++i)
         worker_threads.emplace_back(lobby, h_iocp, listenSocket);
 
+    lobby_mgr.StartSenders();
     vector<thread> tick_thread_list;
     for (int i = 0; i < tick_threads; ++i)
         tick_thread_list.emplace_back(AI, i, tick_threads);
