@@ -71,7 +71,8 @@ public:
 
     void Update(int thread_index = 0, int thread_count = 1); // 틱 스레드 하나 (방을 thread_count 개로 나눠 맡음)
 
-    array<GameMgr, MAX_ROOM> arr_game;
+    std::unique_ptr<GameMgr[]> arr_game; // MAX_ROOM 개 (AllocateRooms)
+    void AllocateRooms(); // SetCapacity 뒤, 스레드를 만들기 전에
     bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)
 
     // 남용 방지 (main 에서 스레드를 만들기 전에 설정, 0 이면 끔)

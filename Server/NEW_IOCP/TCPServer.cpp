@@ -44,6 +44,7 @@ int main(int argc, char *argv[])
     //  --login-timeout N       : 접속 후 N 초 안에 로그인하지 않으면 끊음 (0: 없음). 기본 10
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
+    //  --max-users N    : 동시 접속 상한 (기본 5000, 방은 N / 4 개). 플레이어 하나에 약 9 KB
     int port = SERVERPORT;
     const unsigned cores = thread::hardware_concurrency();
     int tick_threads = (std::max)(1, (std::min)(8, static_cast<int>(cores) - 1));
@@ -51,6 +52,7 @@ int main(int argc, char *argv[])
     int db_latency_ms = 0;
     std::string log_path;
     int crash_test_seconds = 0;
+    int max_users = kDefaultMaxUsers;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -75,6 +77,8 @@ int main(int argc, char *argv[])
             lobby_mgr.loginTimeoutSec = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--max-conn-per-ip" && has_value)
             lobby_mgr.maxConnPerIp = (std::max)(0, atoi(argv[++i]));
+        else if (arg == "--max-users" && has_value)
+            max_users = (std::max)(4, atoi(argv[++i]));
         else if (arg == "--crash-test" && has_value)
             crash_test_seconds = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--tick-threads" && has_value)
@@ -83,7 +87,7 @@ int main(int argc, char *argv[])
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -97,6 +101,8 @@ int main(int argc, char *argv[])
         const size_t slash = dir.find_last_of("\\/");
         crash::Install(slash == std::string::npos ? std::string(".") : dir.substr(0, slash));
     }
+    SetCapacity(max_users);
+    lobby_mgr.AllocateRooms();
     LOG_INFO("capacity: %d players, %d rooms; %d tick thread(s) on %u cores", MAX_USERS, MAX_ROOM, tick_threads, cores);
     LOG_INFO("limits: %d packets/s per connection, login timeout %d s, %d connections per IP (0 = off)",
              lobby_mgr.maxPacketsPerSec, lobby_mgr.loginTimeoutSec, lobby_mgr.maxConnPerIp);

@@ -8,22 +8,22 @@ LobbyMgr::LobbyMgr():
     retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), ip_addr{}, clientaddr(),
     CSpacket()
 {
+    // 플레이어 / 방 배열은 main 이 접속 상한(--max-users)을 정한 뒤 AllocateRooms 에서 초기화한다.
+    // (이 생성자는 전역 객체라 다른 파일의 전역보다 먼저 실행될 수 있어 여기서 건드리지 않는다)
+}
+
+LobbyMgr::~LobbyMgr()
+{
+}
+
+void LobbyMgr::AllocateRooms()
+{
+    arr_game.reset(new GameMgr[MAX_ROOM]);
     for (int i = 0; i < MAX_USERS; ++i)
     {
         arr_player[i].ready = false;
         arr_player[i].m_state = PLST_FREE;
     }
-
-    for (int r_id = 0; r_id < MAX_ROOM; ++r_id)
-    {
-        for (int p_id = 0; p_id < MAX_NUM_PLAYER; ++p_id)
-            //strcpy(arr_lobby[r_id].pl[p_id].name);
-            ;
-    }
-}
-
-LobbyMgr::~LobbyMgr()
-{
 }
 
 namespace
@@ -727,8 +727,9 @@ void LobbyMgr::Update(int thread_index, int thread_count)
             g_stats.MaybeReport(
                 [this] {
                     int users = 0;
-                    for (auto &pl : arr_player)
+                    for (int i = 0; i < MAX_USERS; ++i)
                     {
+                        Player &pl = arr_player[i];
                         lock_guard<mutex> gl{pl.m_slock};
                         users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
                     }

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <map>
 #include <array>
+#include <memory>
 
 #include <d3d12.h>
 #include <DirectXMath.h>
@@ -30,8 +31,11 @@
 #pragma comment(lib, "MSWSock.lib")
 
 constexpr int MAX_AMMO = 0;
-constexpr int MAX_USERS = 2000; // 동시 접속 상한 (스트레스 테스트용으로 400 -> 2000)
-constexpr int MAX_ROOM = 500;   // 방 상한 (4명씩, MAX_USERS / 4)
+// 동시 접속 상한: 실행 옵션 --max-users N (기본 kDefaultMaxUsers). 방은 4명씩이라 N / 4 개.
+// 시작할 때 SetCapacity 로 정하고, 스레드를 만든 뒤에는 바꾸지 않는다.
+constexpr int kDefaultMaxUsers = 5000;
+extern int MAX_USERS;
+extern int MAX_ROOM;
 
 constexpr float PLAYER_SPEED = 10;
 
@@ -300,8 +304,9 @@ struct ZONE
 };
 
 
-extern array<Player, MAX_USERS> arr_player;
-extern array<LOBBY_ROOM, MAX_ROOM> arr_lobby;
+extern std::unique_ptr<Player[]> arr_player;    // MAX_USERS 개
+extern std::unique_ptr<LOBBY_ROOM[]> arr_lobby; // MAX_ROOM 개
+void SetCapacity(int max_users); // main 에서 스레드를 만들기 전에
 
 
 ////////////////////////////////////////////////////////////////
