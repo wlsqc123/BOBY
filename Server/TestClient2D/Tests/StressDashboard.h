@@ -37,6 +37,10 @@ struct Point
     int serverUsers = 0;
     bool hasPhases = false;
     double phases[kPhases] = {};
+    // 장기 실행: 서버 프로세스 메모리 / 핸들, 봇이 스스로 나간 누적 수, 지금 로비에서 60초 넘게 기다리는 봇
+    double privateMb = -1, workingSetMb = -1;
+    long long handles = -1, leaves = 0;
+    int stuck = 0;
 };
 
 // 끝난 단계 하나 (표와 확장성 그래프)
@@ -121,7 +125,9 @@ public:
                  Num(p.snapRate) + "," + Num(p.kbIn) + "," + Num(p.lat50) + "," + Num(p.lat99) + "," + Num(p.gap99) +
                  "," + Num(p.botLoop99) + "," + (p.hasServer ? "1" : "0") + "," + Num(p.tickAvg) + "," +
                  Num(p.tickP99) + "," + Num(p.tickMax) + "," + Num(p.overrunPct) + "," + Num(p.kbOut) + "," +
-                 std::to_string(p.serverUsers) + "," + Phases(p.hasPhases, p.phases) + "]";
+                 std::to_string(p.serverUsers) + "," + Phases(p.hasPhases, p.phases) + "," + Num(p.privateMb) + "," +
+                 Num(p.workingSetMb) + "," + std::to_string(p.handles) + "," + std::to_string(p.leaves) + "," +
+                 std::to_string(p.stuck) + "]";
         }
         j += "],\"steps\":[";
         for (size_t i = 0; i < steps_.size(); ++i)
@@ -267,6 +273,8 @@ th{color:var(--dim);font-weight:500}td.l,th.l{text-align:left;white-space:normal
 <div class="chart"><h2>확장성: 인원별 서버 틱 p99 · 입력 지연 p99 (단계마다)</h2><canvas id="g-scale"></canvas><div class="legend" id="l-scale"></div></div>
 <div class="chart"><h2>서버 틱 구간별 (ms, 틱 한 번 평균, 단계마다)</h2><canvas id="g-pstep"></canvas><div class="legend" id="l-pstep"></div></div>
 <div class="chart"><h2>서버 틱 구간별 (ms, 1초마다)</h2><canvas id="g-ptime"></canvas><div class="legend" id="l-ptime"></div></div>
+<div class="chart" id="c-mem"><h2>서버 메모리 (MB, 장기 실행에서 계속 늘면 누수)</h2><canvas id="g-mem"></canvas><div class="legend" id="l-mem"></div></div>
+<div class="chart" id="c-hnd"><h2>서버 핸들 수 · 봇 재접속 (누적)</h2><canvas id="g-hnd"></canvas><div class="legend" id="l-hnd"></div></div>
 <div class="chart"><h2>클라이언트 수</h2><canvas id="g-clients"></canvas><div class="legend" id="l-clients"></div></div>
 <div class="chart"><h2>서버 틱 (ms, 예산 16.7)</h2><canvas id="g-tick"></canvas><div class="legend" id="l-tick"></div></div>
 <div class="chart"><h2>클라이언트 하나가 받은 스냅샷 / 초 (서버는 30)</h2><canvas id="g-snap"></canvas><div class="legend" id="l-snap"></div></div>
@@ -330,7 +338,13 @@ function render(d){
  chart('g-kb',[{name:'봇이 받은 양',color:'--c',data:col(7)},{name:'서버가 보낸 양',color:'--d',data:srv.map(p=>[p[0],p[17]])}],{xfmt:x=>x.toFixed(0)+'s'});
  chart('g-bot',[{name:'봇 루프 p99',color:'--d',data:col(11)}],{lines:[{y:5,name:'5 ms'}],xfmt:x=>x.toFixed(0)+'s'});
  const S=d.steps;
+ ['g-scale','g-pstep'].forEach(id=>document.getElementById(id).parentElement.style.display=S.length?'':'none');
+ document.querySelector('.tbl').style.display=S.length?'':'none';
  stack('g-pstep',S.filter(s=>s.phases).map(s=>[s.target,s.phases]),x=>x.toFixed(0)+'명');
+ const mem=P.filter(p=>p[20]>=0);
+ document.getElementById('c-mem').style.display=mem.length?'':'none';document.getElementById('c-hnd').style.display=mem.length?'':'none';
+ if(mem.length){chart('g-mem',[{name:'private',color:'--b',data:mem.map(p=>[p[0],p[20]])},{name:'working set',color:'--a',data:mem.map(p=>[p[0],p[21]])}],{xfmt:x=>x.toFixed(0)+'s'});
+  chart('g-hnd',[{name:'핸들',color:'--d',data:mem.map(p=>[p[0],p[22]])},{name:'재접속 / 10',color:'--c',data:P.map(p=>[p[0],p[23]/10])},{name:'로비 60초 초과 봇',color:'--f',data:P.map(p=>[p[0],p[24]])}],{xfmt:x=>x.toFixed(0)+'s'});}
  stack('g-ptime',P.filter(p=>p[19]).map(p=>[p[0],p[19]]),x=>x.toFixed(0)+'s');
  chart('g-scale',[{name:'서버 틱 p99',color:'--b',data:S.filter(s=>s.hasServer).map(s=>[s.target,s.tickP99])},{name:'입력 지연 p99 / 10',color:'--a',data:S.map(s=>[s.target,s.lat99/10])}],{dots:true,lines:[{y:16.7,name:'틱 예산'}],xfmt:x=>x.toFixed(0)+'명'});
  let h='<tr><th>인원</th><th>게임 중</th><th>끊김</th><th>스냅샷/s 평균 (최저)</th><th>간격 p99</th><th>지연 p50 / p99</th><th>서버 틱 평균 / p99 / 최대</th><th>예산 초과 틱</th><th>서버 송신 KB/s</th><th>봇 루프 p99</th><th class="l">판정</th></tr>';

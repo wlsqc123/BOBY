@@ -440,6 +440,7 @@ EX_OVER *LobbyMgr::AcquireSendOver()
         {
             EX_OVER *o = sendPool_.back();
             sendPool_.pop_back();
+            g_stats.sendPoolFree = static_cast<long long>(sendPool_.size());
             return o;
         }
     }
@@ -454,6 +455,7 @@ void LobbyMgr::ReleaseSendOver(EX_OVER *over)
         if (sendPool_.size() < 65536) // 순간적으로 많이 쌓였던 만큼만 보관 (최대 약 270 MB 가 되지 않게)
         {
             sendPool_.push_back(over);
+            g_stats.sendPoolFree = static_cast<long long>(sendPool_.size());
             return;
         }
     }

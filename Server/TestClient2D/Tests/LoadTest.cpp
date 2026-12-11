@@ -66,6 +66,11 @@ struct Config
     int ramp = 200;         // 초당 접속 수
     int threads = 0;        // 0 이면 CPU 수에 맞춰
     int inputHz = 20;
+    // 장기 실행(soak): --clients 명이 soakMinutes 분 동안 게임 -> 나가기 -> 다시 접속을 반복한다
+    int soakMinutes = 0;
+    int churnMin = 30, churnMax = 90; // 게임에 머무는 시간 (초, 봇마다 무작위)
+    double maxMemGrowthMb = 20.0;     // 준비 시간 뒤 서버 private 메모리 증가 허용치 (MB)
+    double maxHandleGrowth = 100.0;   // 같은 구간의 핸들 수 증가 허용치
     int dashboard = -1;      // -1: 스트레스면 8080, 고정 부하면 끔
     bool openBrowser = true; // Windows: 대시보드를 브라우저로 연다
     bool htmlSet = false;
@@ -92,6 +97,8 @@ struct Bot
     int wave = 0;
     Clock::time_point connectAt, nextInput;
     bool connected = false, readySent = false, inGame = false, failed = false, dropped = false;
+    bool stuck = false;            // soak: 접속하고 60초가 지나도 게임에 못 들어감
+    Clock::time_point leaveAt;     // soak: 이때 스스로 나간다
     // 단계 측정: 이 봇이 그 단계에서 받은 스냅샷 수와 구간
     int curStep = -1;
     long long snapsFrom = 0, snapsTo = 0;
@@ -128,6 +135,8 @@ struct ThreadData
 std::vector<std::unique_ptr<ThreadData>> g_threads;
 std::atomic<int> g_step{-1}; // 측정 중인 단계 (-1: 측정 안 함)
 std::atomic<int> g_connected{0}, g_inGame{0}, g_failedConnect{0}, g_dropped{0};
+std::atomic<long long> g_leaves{0}, g_rejoins{0}; // soak: 스스로 나간 수, 다시 들어와 게임까지 간 수
+std::atomic<int> g_stuck{0};
 std::atomic<long long> g_bytesIn{0}, g_snapshots{0}, g_inputs{0};
 std::atomic<bool> g_stop{false};
 volatile std::sig_atomic_t g_interrupted = 0;
@@ -228,6 +237,32 @@ void RunThread(ThreadData &td)
                 g_connected.fetch_add(1);
             }
 
+            if (g_cfg.soakMinutes > 0)
+            {
+                if (b.inGame && now >= b.leaveAt)
+                {
+                    // 스스로 나가고 잠시 뒤 새 세션으로 다시 접속한다 (끊김으로 세지 않음)
+                    const std::string tag = b.session->Tag();
+                    b.session->Close(nullptr);
+                    b.session.reset(new GameSession(tag.c_str()));
+                    b.session->quiet = true;
+                    g_inGame.fetch_sub(1);
+                    g_connected.fetch_sub(1);
+                    g_leaves.fetch_add(1);
+                    b.connected = b.readySent = b.inGame = b.stuck = false;
+                    b.lastBytes = b.lastSnaps = 0;
+                    b.curStep = -1;
+                    std::uniform_int_distribution<int> back(500, 3000);
+                    b.connectAt = now + std::chrono::milliseconds(back(b.rng));
+                    continue;
+                }
+                if (!b.inGame && !b.stuck && now - b.connectAt > std::chrono::seconds(60))
+                {
+                    b.stuck = true;
+                    g_stuck.fetch_add(1);
+                }
+            }
+
             GameSession &s = *b.session;
             s.Poll();
             if (!s.Connected())
@@ -249,6 +284,18 @@ void RunThread(ThreadData &td)
                 b.inGame = true;
                 b.nextInput = now;
                 g_inGame.fetch_add(1);
+                if (g_cfg.soakMinutes > 0)
+                {
+                    std::uniform_int_distribution<int> stay(g_cfg.churnMin * 1000, (std::max)(g_cfg.churnMin, g_cfg.churnMax) * 1000);
+                    b.leaveAt = now + std::chrono::milliseconds(stay(b.rng));
+                    if (b.tick > 0)
+                        g_rejoins.fetch_add(1);
+                    if (b.stuck)
+                    {
+                        b.stuck = false;
+                        g_stuck.fetch_sub(1); // 늦게라도 들어갔으면 지금 막혀 있는 수에서 뺀다
+                    }
+                }
                 // 접속부터 게임 시작까지 (그 봇이 들어온 단계에 기록)
                 ttg_wave.emplace_back(b.wave, std::chrono::duration<double>(now - b.connectAt).count());
             }
@@ -347,6 +394,8 @@ struct ServerRow
     double phases[dash::kPhases] = {}; // 틱 한 번의 구간별 평균 ms (서버 CSV 의 ph_* 열)
     double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 (서버 CSV 에 있을 때)
     double gamePackets = -1, wsaSends = 0, completions = 0; // 초당 게임 패킷, WSASend 호출, IOCP 통지
+    double workingSetMb = -1, privateMb = -1;
+    long long handles = -1, sendPool = -1;
 };
 
 // 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
@@ -414,6 +463,13 @@ public:
                 r.gamePackets = std::atof(c[31].c_str());
                 r.wsaSends = std::atof(c[32].c_str());
                 r.completions = std::atof(c[34].c_str());
+            }
+            if (c.size() >= 39)
+            {
+                r.workingSetMb = std::atof(c[35].c_str());
+                r.privateMb = std::atof(c[36].c_str());
+                r.handles = std::atoll(c[37].c_str());
+                r.sendPool = std::atoll(c[38].c_str());
             }
             rows.push_back(r);
         }
@@ -645,6 +701,8 @@ void PrintUsage()
         "usage: LoadTest [--ip 127.0.0.1] [--port 9000] [--ramp 200] [--threads N] [--input-hz 20]\n"
         "  fixed load:  [--clients 400] [--duration 60]\n"
         "  stress:      --step 200 [--max 0 (= no limit)] [--step-seconds 15] [--keep-going]\n"
+        "  soak:        --soak <minutes> --clients 1000 [--churn 30-90] [--max-mem-growth 20]\n"
+        "               (clients leave after 30-90 s in a game and connect again; checks server memory / handles)\n"
         "  output:      [--server-stats <server.csv>] [--dashboard 8080 | 0] [--no-open] [--html <file.html>]\n"
         "               [--csv <per-second.csv>] [--report <table.md>]\n"
         "\n"
@@ -662,7 +720,7 @@ bool ParseArgs(int argc, char **argv)
         static const char *kNeedsValue[] = {"--ip",      "--port",  "--clients",      "--duration", "--step",
                                             "--max",     "--ramp",  "--step-seconds", "--threads",  "--input-hz",
                                             "--csv",     "--html",  "--server-stats", "--report",   "--map",
-                                            "--dashboard"};
+                                            "--dashboard", "--soak", "--churn", "--max-mem-growth"};
         const char *v = nullptr;
         if (a == "--keep-going")
             g_cfg.keepGoing = true;
@@ -711,6 +769,19 @@ bool ParseArgs(int argc, char **argv)
                 g_cfg.report = v;
             else if (a == "--dashboard")
                 g_cfg.dashboard = (std::max)(0, std::atoi(v));
+            else if (a == "--soak")
+                g_cfg.soakMinutes = (std::max)(1, std::atoi(v));
+            else if (a == "--churn") // 예: 30-90 (게임에 머무는 초)
+            {
+                int lo = 0, hi = 0;
+                if (std::sscanf(v, "%d-%d", &lo, &hi) == 2 && lo > 0 && hi >= lo)
+                {
+                    g_cfg.churnMin = lo;
+                    g_cfg.churnMax = hi;
+                }
+            }
+            else if (a == "--max-mem-growth")
+                g_cfg.maxMemGrowthMb = std::atof(v);
             // --map: run-server-test.ps1 이 모든 테스트에 넘기는 인자 (여기서는 쓰지 않음)
         }
         else
@@ -737,34 +808,45 @@ int main(int argc, char **argv)
 #endif
     std::signal(SIGINT, OnInterrupt);
 
+    const bool soak = g_cfg.soakMinutes > 0;
+    if (soak)
+        g_cfg.step = 0;
     const bool stress = g_cfg.step > 0;
     const int wave_size = stress ? g_cfg.step : g_cfg.clients;
     const int max_waves = !stress ? 1 : (g_cfg.max > 0 ? (std::max)(1, g_cfg.max / g_cfg.step) : 1 << 30);
-    const int measure_seconds = stress ? g_cfg.stepSeconds : g_cfg.duration;
+    const int measure_seconds = soak ? g_cfg.soakMinutes * 60 : stress ? g_cfg.stepSeconds : g_cfg.duration;
+    double soak_start_t = -1;
     if (g_cfg.threads <= 0)
         g_cfg.threads = (std::max)(4, static_cast<int>(std::thread::hardware_concurrency()) / 2);
     if (g_cfg.dashboard < 0)
-        g_cfg.dashboard = stress ? 8080 : 0;
-    if (!g_cfg.htmlSet && stress)
-        g_cfg.html = "stress-report.html";
+        g_cfg.dashboard = stress || soak ? 8080 : 0;
+    if (!g_cfg.htmlSet && (stress || soak))
+        g_cfg.html = soak ? "soak-report.html" : "stress-report.html";
 
     char limit[32] = "no limit";
     if (stress && g_cfg.max > 0)
         std::snprintf(limit, sizeof(limit), "up to %d", max_waves * wave_size);
-    if (stress)
+    if (soak)
+        std::printf("soak test: %d clients for %d min, each leaves after %d-%d s in a game and connects again, %d/s ramp, "
+                    "%d threads\n",
+                    wave_size, g_cfg.soakMinutes, g_cfg.churnMin, g_cfg.churnMax, g_cfg.ramp, g_cfg.threads);
+    else if (stress)
         std::printf("stress test: +%d clients per step, %s, %d s per step, %d/s ramp, %d threads, %d inputs/s%s\n",
                     wave_size, limit, measure_seconds, g_cfg.ramp, g_cfg.threads, g_cfg.inputHz,
                     g_cfg.keepGoing ? ", keep going past the limits" : ", stop at the first step over the limits");
     else
         std::printf("load test: %d clients, %d s measured, %d/s ramp, %d threads, %d inputs/s\n", wave_size,
                     measure_seconds, g_cfg.ramp, g_cfg.threads, g_cfg.inputHz);
-    if (stress && g_cfg.serverStats.empty())
+    if ((stress || soak) && g_cfg.serverStats.empty())
         std::printf("note: no --server-stats, so server tick times are not shown (TCPServer ... --stats server.csv, "
                     "then LoadTest ... --server-stats <path to server.csv>)\n");
     std::fflush(stdout);
 
     dash::Dashboard board;
-    board.title = stress ? "BOBY 스트레스 테스트 (+" + std::to_string(wave_size) + "명씩)" : "BOBY 부하 테스트";
+    board.title = soak     ? "BOBY 장기 실행 테스트 (" + std::to_string(wave_size) + "명, " +
+                                 std::to_string(g_cfg.soakMinutes) + "분)"
+                  : stress ? "BOBY 스트레스 테스트 (+" + std::to_string(wave_size) + "명씩)"
+                           : "BOBY 부하 테스트";
     bool board_on = false;
     if (g_cfg.dashboard > 0)
     {
@@ -799,6 +881,7 @@ int main(int argc, char **argv)
         std::fprintf(csv, "time_s,step,target,connected,in_game,snapshots_s,kb_in_s,inputs_s,dropped,lat_p50_ms,"
                           "lat_p99_ms,gap_p99_ms,bot_loop_p99_ms\n");
     ServerTail server;
+    std::vector<dash::Point> history; // 1초마다 (장기 실행 판정에 쓴다)
     long long prev_bytes = 0, prev_snaps = 0, prev_inputs = 0;
     double t = 0;
     int target = 0;
@@ -846,9 +929,15 @@ int main(int argc, char **argv)
                 p.hasPhases = r.hasPhases;
                 for (int i = 0; i < dash::kPhases; ++i)
                     p.phases[i] = r.phases[i];
+                p.privateMb = r.privateMb;
+                p.workingSetMb = r.workingSetMb;
+                p.handles = r.handles;
             }
         }
+        p.leaves = g_leaves.load();
+        p.stuck = g_stuck.load();
         board.AddPoint(p);
+        history.push_back(p);
         std::printf("[load] %s t=%3.0fs target %d connected %d in game %d | %lld snapshots/s, %.1f KB/s in, "
                     "%lld inputs/s | delay p99 %.0f ms | bot loop p99 %.1f ms | dropped %d, failed %d\n",
                     phase, t, target, p.connected, p.inGame, snaps - prev_snaps, p.kbIn, inputs - prev_inputs,
@@ -910,6 +999,24 @@ int main(int argc, char **argv)
         if (g_interrupted)
             break;
 
+        if (soak)
+        {
+            // 장기 실행: 단계 표본은 모으지 않고(수 시간이면 너무 커진다) 1초마다의 값으로 판정한다
+            soak_start_t = t;
+            for (int s = 0; s < measure_seconds && !g_interrupted; ++s)
+            {
+                if (s % 10 == 0)
+                {
+                    char ph[160];
+                    std::snprintf(ph, sizeof(ph), "장기 실행 %d / %d 분 (%d명, %d~%d초마다 나갔다 다시 접속)", s / 60,
+                                  g_cfg.soakMinutes, target, g_cfg.churnMin, g_cfg.churnMax);
+                    board.SetPhase(ph);
+                }
+                second("soak", -1);
+            }
+            break;
+        }
+
         // 2) 측정
         board.SetPhase(std::to_string(target) + "명 측정 중 (" + std::to_string(measure_seconds) + "초)");
         const int reached = g_inGame.load();
@@ -967,6 +1074,152 @@ int main(int argc, char **argv)
         th.join();
     if (csv)
         std::fclose(csv);
+
+    if (soak)
+    {
+        // ---- 장기 실행 판정: 준비 시간(처음 접속 + 메모리 풀이 자라는 시간)을 뺀 구간에서
+        //      서버 메모리 / 핸들이 시간에 따라 늘어나는지 (직선 맞춤의 기울기 x 구간 길이)
+        const double soak_secs = g_cfg.soakMinutes * 60.0;
+        const double warm_t = soak_start_t + (std::max)(60.0, soak_secs * 0.2);
+        std::vector<const dash::Point *> win;
+        for (const auto &p : history)
+            if (soak_start_t >= 0 && p.t >= warm_t && p.privateMb >= 0)
+                win.push_back(&p);
+        auto fit = [&win](auto value) {
+            // 최소제곱 직선의 기울기 (초당)
+            double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+            for (const dash::Point *p : win)
+            {
+                const double x = p->t, y = value(*p);
+                n += 1;
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                sxy += x * y;
+            }
+            const double d = n * sxx - sx * sx;
+            return n >= 2 && d != 0 ? (n * sxy - sx * sy) / d : 0.0;
+        };
+        const double span = win.size() >= 2 ? win.back()->t - win.front()->t : 0.0;
+        const double mem_growth = fit([](const dash::Point &p) { return p.privateMb; }) * span;
+        const double ws_growth = fit([](const dash::Point &p) { return p.workingSetMb; }) * span;
+        const double handle_growth = fit([](const dash::Point &p) { return static_cast<double>(p.handles); }) * span;
+        int over_lat = 0, low_snap = 0, soak_seconds = 0, stuck_max = 0;
+        for (const auto &p : history)
+        {
+            if (soak_start_t < 0 || p.t <= soak_start_t)
+                continue;
+            ++soak_seconds;
+            over_lat += p.lat99 > g_cfg.maxLatencyP99 ? 1 : 0;
+            low_snap += p.inGame > 0 && p.snapRate < g_cfg.minSnapshotRate ? 1 : 0;
+            stuck_max = (std::max)(stuck_max, p.stuck);
+        }
+        double overruns = 0, ticks = 0;
+        const long long soak_from_ms = UnixMs() - static_cast<long long>((t - soak_start_t) * 1000.0);
+        for (const auto &row : server.rows)
+            if (row.unixMs >= soak_from_ms)
+            {
+                overruns += row.overruns;
+                ticks += row.ticks;
+            }
+        const double minutes_run = soak_start_t >= 0 ? (t - soak_start_t) / 60.0 : 0.0;
+        const bool have_mem = win.size() >= 30;
+        char buf[400];
+        bool ok = true;
+        auto check = [&](bool pass, const char *text) {
+            Report(pass, text);
+            ok = ok && pass;
+        };
+        std::snprintf(buf, sizeof(buf), "soak ran %.1f of %d min with %d clients: %lld leaves, %lld rejoined a game",
+                      minutes_run, g_cfg.soakMinutes, wave_size, g_leaves.load(), g_rejoins.load());
+        check(minutes_run >= g_cfg.soakMinutes * 0.95 && g_rejoins.load() > 0, buf);
+        std::snprintf(buf, sizeof(buf), "no unexpected disconnects or refused connections (%d dropped, %d failed)",
+                      g_dropped.load(), g_failedConnect.load());
+        check(g_dropped.load() == 0 && g_failedConnect.load() == 0, buf);
+        std::snprintf(buf, sizeof(buf), "every client got back into a game within 60 s (at most %d waiting longer at once, %d now)",
+                      stuck_max, g_stuck.load());
+        check(stuck_max == 0, buf);
+        if (have_mem)
+        {
+            std::snprintf(buf, sizeof(buf),
+                          "server memory flat after warm-up: private %+.1f MB, working set %+.1f MB over %.1f min "
+                          "(%.1f -> %.1f MB, limit %+.0f MB)",
+                          mem_growth, ws_growth, span / 60.0, win.front()->privateMb, win.back()->privateMb,
+                          g_cfg.maxMemGrowthMb);
+            check(mem_growth <= g_cfg.maxMemGrowthMb, buf);
+            std::snprintf(buf, sizeof(buf), "server handles flat after warm-up: %+.0f (%lld -> %lld, limit %+.0f)",
+                          handle_growth, win.front()->handles, win.back()->handles, g_cfg.maxHandleGrowth);
+            check(handle_growth <= g_cfg.maxHandleGrowth, buf);
+        }
+        else
+            Report(false, "server memory: no data (run TCPServer with --stats and pass --server-stats; needs a few minutes)");
+        std::snprintf(buf, sizeof(buf),
+                      "input delay p99 over %.0f ms in %d of %d seconds, snapshots under %.0f/s in %d seconds, "
+                      "server ticks over 16.7 ms %.2f%%",
+                      g_cfg.maxLatencyP99, over_lat, soak_seconds, g_cfg.minSnapshotRate, low_snap,
+                      ticks > 0 ? 100.0 * overruns / ticks : 0.0);
+        check(soak_seconds > 0 && over_lat <= soak_seconds / 100 && low_snap <= soak_seconds / 100, buf);
+        std::printf("RESULT soak clients=%d minutes=%.1f leaves=%lld rejoins=%lld dropped=%d failed=%d stuck_max=%d "
+                    "mem_growth_mb=%.1f handle_growth=%.0f\n",
+                    wave_size, minutes_run, g_leaves.load(), g_rejoins.load(), g_dropped.load(),
+                    g_failedConnect.load(), stuck_max, mem_growth, handle_growth);
+
+        // 분마다 표 (--report)
+        if (!g_cfg.report.empty())
+            if (FILE *f = OpenWrite(g_cfg.report))
+            {
+                std::fprintf(f, "### Soak test: %d clients, %d min, each leaves after %d-%d s in a game and connects "
+                                "again\n\n",
+                             wave_size, g_cfg.soakMinutes, g_cfg.churnMin, g_cfg.churnMax);
+                std::fprintf(f, "| minute | in game | leaves (total) | waiting > 60 s | server private MB | working set MB | "
+                                "handles | tick avg ms | input delay p99 max ms |\n|---|---|---|---|---|---|---|---|---|\n");
+                for (int m = 0; soak_start_t >= 0; ++m)
+                {
+                    const dash::Point *last = nullptr;
+                    double lat_max = 0, tick_sum = 0;
+                    int n = 0;
+                    for (const auto &p : history)
+                        if (p.t > soak_start_t + m * 60 && p.t <= soak_start_t + (m + 1) * 60)
+                        {
+                            last = &p;
+                            lat_max = (std::max)(lat_max, p.lat99);
+                            tick_sum += p.tickAvg;
+                            ++n;
+                        }
+                    if (!last)
+                        break;
+                    std::fprintf(f, "| %d | %d | %lld | %d | %.1f | %.1f | %lld | %.2f | %.0f |\n", m + 1, last->inGame,
+                                 last->leaves, last->stuck, last->privateMb, last->workingSetMb, last->handles,
+                                 n ? tick_sum / n : 0.0, lat_max);
+                }
+                std::fprintf(f, "\nAfter a warm-up of %.0f s: private memory %+.1f MB, working set %+.1f MB, handles %+.0f "
+                                "(least-squares slope x %.1f min). Limits %+.0f MB and %+.0f handles.\n",
+                             warm_t - soak_start_t, mem_growth, ws_growth, handle_growth, span / 60.0,
+                             g_cfg.maxMemGrowthMb, g_cfg.maxHandleGrowth);
+                std::fclose(f);
+            }
+
+        char verdict[200];
+        std::snprintf(verdict, sizeof(verdict), "%s: 메모리 %+.1f MB, 핸들 %+.0f, 재접속 %lld번, 끊김 %d",
+                      ok ? "통과" : "실패", mem_growth, handle_growth, g_leaves.load(), g_dropped.load());
+        board.SetPhase(g_interrupted ? "끝남: Ctrl+C" : "끝남", verdict, !ok);
+        if (!g_cfg.html.empty())
+            if (FILE *f = OpenWrite(g_cfg.html))
+            {
+                const std::string page = board.StaticHtml();
+                std::fwrite(page.data(), 1, page.size(), f);
+                std::fclose(f);
+                std::printf("report: %s (open it in a browser)\n", g_cfg.html.c_str());
+            }
+        if (board_on)
+        {
+            std::this_thread::sleep_for(2s);
+            board.Stop();
+        }
+        std::fflush(stdout);
+        net::Cleanup();
+        return ok ? 0 : 1;
+    }
 
     // 표
     std::printf("\n%s\n", kTableHead);

@@ -71,6 +71,16 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    그때는 접속 거부로 멈춥니다. 늘리려면 관리자 명령 프롬프트에서:
      netsh int ipv4 set dynamicport tcp start=10000 num=55000
 
+장기 실행 테스트 (메모리 / 핸들 누수, 접속 반복)
+------------------------------------------------
+1. 서버:  server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0
+2. 봇:    testclient\LoadTest.exe --soak 60 --clients 1000 --server-stats ..\server\server.csv
+   - 1,000명이 60분 동안 게임에 30~90초 머물다 나가고 1~3초 뒤 다시 접속합니다 (--churn 30-90 으로 조정).
+   - 대시보드(http://localhost:8080)에 서버 메모리(private / working set), 핸들 수, 재접속 누적이 나옵니다.
+   - 끝나면 판정: 예상치 못한 끊김 / 접속 거부 0, 60초 넘게 로비에 갇힌 봇 0,
+     준비 시간(20%, 최소 1분) 뒤 서버 메모리 증가 20 MB 이하(--max-mem-growth), 핸들 증가 100 이하,
+     입력 지연과 스냅샷 기준을 넘은 초가 1% 이하. 결과는 soak-report.html 과 --report 표(분마다).
+
 서버 틱 구간별 시간 (프로파일러 없이)
 -------------------------------------
 - TCPServer --stats 의 CSV 와 [stats] 줄에 틱 한 번을 구간으로 나눈 평균 시간이 나옵니다:

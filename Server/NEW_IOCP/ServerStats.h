@@ -17,6 +17,12 @@
 #ifdef _MSC_VER
 #include <share.h>
 #endif
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#endif
 
 // 틱 한 번을 구간별로 나눈 시간 (ms). 서로 겹치지 않고, 합하면 틱 시간과 거의 같다.
 // 프로파일러 없이도 인원이 늘 때 어느 구간이 커지는지 1초마다 CSV 와 대시보드에서 볼 수 있게 한다.
@@ -54,6 +60,7 @@ public:
     std::atomic<long long> sendsInline{0};  // 바로 끝나서 IOCP 통지 없이 처리한 WSASend
     std::atomic<long long> completions{0};  // 워커 스레드가 꺼낸 IOCP 통지 수
     std::atomic<long long> *gamePackets = nullptr; // 합치기 전 게임 패킷 수 (main 이 GameMgr::packetsQueued 를 연결)
+    std::atomic<long long> sendPoolFree{0}; // 송신 버퍼 풀에 쉬고 있는 버퍼 수 (장기 실행에서 늘기만 하는지 본다)
 
     // ---- 설정 (main 에서 스레드를 만들기 전에)
     int reportSeconds = 5;   // 콘솔 출력 간격
@@ -141,6 +148,7 @@ public:
         s.inlinePerSec = Rate(sendsInline, prevInline_, secs);
         s.completionsPerSec = Rate(completions, prevCompletions_, secs);
         s.gamePacketsPerSec = gamePackets ? Rate(*gamePackets, prevGamePackets_, secs) : 0.0;
+        SampleProcess(s);
         s.db = sample_db();
         s.dbDonePerSec = (s.db.done - prevDbDone_) / secs;
         prevDbDone_ = s.db.done;
@@ -177,6 +185,8 @@ public:
                         s.gamePacketsPerSec, s.wsaSendsPerSec,
                         s.wsaSendsPerSec > 0 ? s.gamePacketsPerSec / s.wsaSendsPerSec : 0.0, s.inlinePerSec,
                         s.completionsPerSec);
+            std::printf("[stats] process: working set %.1f MB, private %.1f MB, handles %lld, send buffers pooled %lld\n",
+                        s.workingSetMb, s.privateMb, s.handles, sendPoolFree.load());
             std::fflush(stdout);
             secondsSinceReport_ = 0;
             worst_ = Snapshot();
@@ -200,6 +210,8 @@ private:
         TickPhases phases; // 틱 한 번 평균
         double sendBusyPct = 0, sendDelayMax = 0; // 송신 스레드 사용률 (평균), 큐 대기 최대
         double wsaSendsPerSec = 0, inlinePerSec = 0, completionsPerSec = 0, gamePacketsPerSec = 0;
+        double workingSetMb = 0, privateMb = 0; // 프로세스 메모리 (장기 실행 테스트: 새는지)
+        long long handles = 0;
     };
 
     static void Summarize(std::vector<double> &ticks, Snapshot &s)
@@ -217,6 +229,24 @@ private:
         s.tickAvg = sum / ticks.size();
         std::sort(ticks.begin(), ticks.end());
         s.tickP99 = ticks[(std::min)(ticks.size() - 1, static_cast<size_t>(ticks.size() * 0.99))];
+    }
+
+    static void SampleProcess(Snapshot &s)
+    {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc)))
+        {
+            s.workingSetMb = pmc.WorkingSetSize / (1024.0 * 1024.0);
+            s.privateMb = pmc.PrivateUsage / (1024.0 * 1024.0);
+        }
+        DWORD handles = 0;
+        if (GetProcessHandleCount(GetCurrentProcess(), &handles))
+            s.handles = handles;
+#else
+        (void)s;
+#endif
     }
 
     static double Rate(const std::atomic<long long> &now, long long &prev, double secs)
@@ -247,7 +277,7 @@ private:
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
                            "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
                            "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms,game_packets_s,wsasend_s,send_inline_s,"
-                           "iocp_completions_s\n");
+                           "iocp_completions_s,mem_working_set_mb,mem_private_mb,handles,send_pool_free\n");
         std::fflush(csv_);
     }
 
@@ -260,14 +290,15 @@ private:
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
         std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
-                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f\n",
+                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.2f,%.2f,%lld,%lld\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
                      s.pending, sendFailures.load(), accepts.load(), disconnects.load(), s.db.queued, s.dbDonePerSec,
                      s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks, s.phases.lockWait, s.phases.monsters,
                      s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax, s.gamePacketsPerSec,
-                     s.wsaSendsPerSec, s.inlinePerSec, s.completionsPerSec);
+                     s.wsaSendsPerSec, s.inlinePerSec, s.completionsPerSec, s.workingSetMb, s.privateMb, s.handles,
+                     sendPoolFree.load());
         std::fflush(csv_);
     }
 

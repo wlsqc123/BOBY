@@ -184,6 +184,16 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet --max-conn-per-ip 0' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
 
+      # 장기 실행 테스트: 1,000명이 10분 동안 게임 20~60초 -> 나가기 -> 다시 접속을 반복한다.
+      # 끊김 / 접속 거부 / 로비에 갇힌 봇이 없고, 준비 시간 뒤 서버 메모리와 핸들이 늘지 않는지 (누수) 본다.
+      - name: Soak test (1000 clients, 10 min, reconnect churn)
+        id: soak
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
+
       # 스트레스 테스트: 봇을 200명씩 상한 없이 늘려 가며 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
       # 서버는 --max-users 20000 으로 띄워서 서버의 접속 상한이 아니라 성능 한계에서 멈추게 한다.
       # 그래프는 stress-dashboard.html (아티팩트) 로 남는다.
@@ -217,6 +227,10 @@ jobs:
             stress-client.csv
             stress-report.md
             stress-dashboard.html
+            soak-server.csv
+            soak-client.csv
+            soak-report.md
+            soak-dashboard.html
             stress1-server.csv
             stress1-client.csv
             stress1-report.md
@@ -224,6 +238,7 @@ jobs:
             LoadTest.exe.log
             server-47902.log
             server-47903.log
+            server-47905.log
             crash-test-*.log
             server-47920.log
             AutoPlayTest.exe.log
@@ -276,6 +291,7 @@ jobs:
             'AiClear'      = '${{ steps.aiclear.outcome }}'
             'AiEscort'     = '${{ steps.aiescort.outcome }}'
             'CrashDump'    = '${{ steps.crash.outcome }}'
+            'SoakTest'     = '${{ steps.soak.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
             'StressLegacySend' = '${{ steps.stress_single.outcome }}'
           }
