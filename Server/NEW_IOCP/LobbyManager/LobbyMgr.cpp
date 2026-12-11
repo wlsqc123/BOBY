@@ -725,7 +725,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
             if (!game.isRunning)
                 continue;
             ++running;
-            const std::vector<GameMgr::Outgoing> packets = game.Tick(&phases);
+            std::vector<GameMgr::Outgoing> packets = game.Tick(&phases);
             const auto send_start = chrono::steady_clock::now();
             for (auto &packet : packets)
                 do_send(packet.playerId, packet.bytes.data());
