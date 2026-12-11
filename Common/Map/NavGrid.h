@@ -49,6 +49,23 @@ public:
         }
     }
 
+    // 추가로 막을 칸 (예: 플레이어 AI 는 용암 바닥을 피한다). pred(칸 중심 x, z) 가 true 면 막는다. 막은 칸 수를 돌려준다.
+    template <class Pred> int BlockWhere(Pred pred)
+    {
+        int n = 0;
+        for (int z = 0; z < depth_; ++z)
+            for (int x = 0; x < width_; ++x)
+            {
+                const Vec3 c = CellCenter(x, z);
+                if (!blocked_[Index(x, z)] && pred(c.x, c.z))
+                {
+                    blocked_[Index(x, z)] = 1;
+                    ++n;
+                }
+            }
+        return n;
+    }
+
     bool Built() const { return world_ != nullptr; }
     int Width() const { return width_; }
     int Depth() const { return depth_; }

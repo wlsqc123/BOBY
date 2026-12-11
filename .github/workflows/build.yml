@@ -129,6 +129,21 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
+      # 플레이어 AI: 4명이 알아서 게임을 끝까지 깨는지, 리더 1명 + 엄호 3명으로도 깨는지 (서버 전체의 통합 테스트)
+      - name: AI clear test (4 AI players play the whole game)
+        id: aiclear
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test AutoPlayTest.exe -Port 47940 -Title 'AI clear' -ServerDir server -TestArgs '--limit 480'
+
+      - name: AI escort test (a leader and 3 AI escorts)
+        id: aiescort
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test AutoPlayTest.exe -Port 47941 -Title 'AI escort' -ServerDir server -TestArgs '--escort --limit 480'
+
       # 남용 방지: 로그인하지 않는 연결, 패킷 도배, IP 당 접속 수 (짧은 제한으로 띄운 서버)
       - name: Abuse test (login timeout, flood, connections per IP)
         id: abuse
@@ -203,6 +218,9 @@ jobs:
             server-47903.log
             crash-test-*.log
             server-47920.log
+            AutoPlayTest.exe.log
+            server-47940.log
+            server-47941.log
           if-no-files-found: warn
           retention-days: 30
 
@@ -247,6 +265,8 @@ jobs:
             'LoadTest'     = '${{ steps.load.outcome }}'
             'DbTest'       = '${{ steps.dbtest.outcome }}'
             'AbuseTest'    = '${{ steps.abuse.outcome }}'
+            'AiClear'      = '${{ steps.aiclear.outcome }}'
+            'AiEscort'     = '${{ steps.aiescort.outcome }}'
             'CrashDump'    = '${{ steps.crash.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
             'Stress1Thread' = '${{ steps.stress_single.outcome }}'

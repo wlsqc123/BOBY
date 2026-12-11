@@ -50,11 +50,14 @@ struct Knowledge
     mapdata::NavGrid nav;      // 플레이어 몸 크기
     std::vector<int> monsterZone; // 몬스터 번호 -> 구역 (-1: 쓰지 않는 슬롯)
     int lastZone = 0;
+    int lavaCells = 0;
 
     bool Build(const mapdata::World &w)
     {
         world = &w;
         nav.Build(w, w.data.physics.playerHalfExtents, w.data.physics.playerHeightOffset);
+        // 용암 바닥(밟으면 초당 피해)은 길로 쓰지 않는다. 미로의 높은 길은 피해가 없어 그대로 다닌다.
+        lavaCells = nav.BlockWhere([&w](float x, float z) { return w.LavaDamagePerSecond(x, z) > 0.f; });
         monsterZone.assign(MAX_NUM_OBJECT, -1);
         for (const auto &m : w.data.monsters)
             if (m.active && m.id >= 0 && m.id < MAX_NUM_OBJECT)
