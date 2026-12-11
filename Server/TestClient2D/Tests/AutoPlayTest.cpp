@@ -214,10 +214,10 @@ int main(int argc, char **argv)
     if (escort)
     {
         const double avg = escort_samples ? escort_dist_sum / escort_samples : 0;
-        const double near = escort_samples ? 100.0 * escort_near / escort_samples : 0;
+        const double near_pct = escort_samples ? 100.0 * escort_near / escort_samples : 0;
         std::snprintf(buf, sizeof(buf), "escorts stayed with the leader: average %.0f units away, within 700 units %.0f%% of the time",
-                      avg, near);
-        Report(near >= 70.0, buf);
+                      avg, near_pct);
+        Report(near_pct >= 70.0, buf);
         long long escort_hits = 0;
         for (size_t i = 1; i < sessions.size(); ++i)
             escort_hits += hits[sessions[i]->MyIndex()];
