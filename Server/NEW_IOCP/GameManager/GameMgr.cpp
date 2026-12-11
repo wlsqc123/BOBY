@@ -421,12 +421,12 @@ void GameMgr::InitGame(int id[4])
     isRunning = true;
 }
 
-std::vector<std::reference_wrapper<Player>> GameMgr::RoomPlayers() const
+GameMgr::PlayerList GameMgr::RoomPlayers() const
 {
-    std::vector<std::reference_wrapper<Player>> players;
+    PlayerList players;
     for (int i = 0; i < MAX_NUM_PLAYER; ++i)
         if (playerActive_[i])
-            players.push_back(std::ref(arr_player[playerIds[i]]));
+            players.items[players.count++] = &arr_player[playerIds[i]];
     return players;
 }
 
@@ -534,7 +534,7 @@ bool GameMgr::HasLineOfSight(const Vector3 &from, const Vector3 &to) const
     if (distance < 1.f)
         return true;
     const Vector3 dir = delta / distance;
-    if (StaticHitDistance(from, dir) < distance)
+    if (StaticHitDistance(from, dir, distance) < distance)
         return false;
     const mapdata::Vec3 o = ToVec3(from), d = ToVec3(dir);
     for (size_t i = 0; i < interactions_.size(); ++i)
@@ -548,12 +548,12 @@ bool GameMgr::HasLineOfSight(const Vector3 &from, const Vector3 &to) const
     return true;
 }
 
-float GameMgr::StaticHitDistance(const Vector3 &origin, const Vector3 &direction) const
+float GameMgr::StaticHitDistance(const Vector3 &origin, const Vector3 &direction, float max_distance) const
 {
     float nearest = FLT_MAX;
     const mapdata::Vec3 o = ToVec3(origin), d = ToVec3(direction);
     float t;
-    if (world_->height.Raycast(o, d, 10000.f, &t))
+    if (world_->height.Raycast(o, d, (std::min)(max_distance, 10000.f), &t))
         nearest = t;
     for (const auto &b : world_->wallBoxes) // 난간은 총알이 통과
         if (mapdata::physics::RayAabb(o, d, b, &t) && t < nearest)
@@ -592,11 +592,13 @@ void GameMgr::UpdateLocked(TickPhases *phases)
         switch (npc_[n_id].state)
         {
         case NoneState:
+        {
+            // 지금 구역의 몬스터만 깨어난다 (플레이어마다가 아니라 몬스터마다 한 번만 확인)
+            const auto &zone_mobs = zones_.at(currentZoneLevel_).monsterID;
+            if (find(zone_mobs.begin(), zone_mobs.end(), n_id) == zone_mobs.end())
+                break;
             for (Player &p : RoomPlayers())
             {
-                if (find(zones_.at(currentZoneLevel_).monsterID.begin(), zones_.at(currentZoneLevel_).monsterID.end(),
-                         n_id) == zones_.at(currentZoneLevel_).monsterID.end())
-                    continue;
                 if (p.status.hp <= 0)
                     continue;
                 if (Vector3::Distance(npc_[n_id].CurPos, p.CurPos) < npc_[n_id].sight)
@@ -606,6 +608,7 @@ void GameMgr::UpdateLocked(TickPhases *phases)
                 }
             }
             break;
+        }
         case Hit:
             TracePlayer(n_id);
             break;

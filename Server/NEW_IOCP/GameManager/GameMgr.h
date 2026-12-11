@@ -68,7 +68,26 @@ private:
     void UpdateLocked(TickPhases *phases = nullptr);
 
     // 이 방에 남아 있는 플레이어 (arr_player 전체가 아니라 방 안만 돌기 위해)
-    std::vector<std::reference_wrapper<Player>> RoomPlayers() const;
+    // 방에 있는 플레이어 (최대 4명). 틱마다 몬스터 수만큼 불리므로 힙 할당 없이 고정 배열로 돌려준다.
+    struct PlayerList
+    {
+        Player *items[MAX_NUM_PLAYER] = {};
+        int count = 0;
+        struct Iter
+        {
+            Player *const *p;
+            Player &operator*() const { return **p; }
+            Iter &operator++()
+            {
+                ++p;
+                return *this;
+            }
+            bool operator!=(const Iter &o) const { return p != o.p; }
+        };
+        Iter begin() const { return Iter{items}; }
+        Iter end() const { return Iter{items + count}; }
+    };
+    PlayerList RoomPlayers() const;
     // 전체 플레이어 번호가 이 방에 남아 있는 플레이어인지 (몬스터 추적 대상 확인)
     bool IsActivePlayer(int globalId) const;
 
@@ -80,7 +99,8 @@ private:
     bool HasLineOfSight(const Vector3 &from, const Vector3 &to) const;
     bool AllLeversPulled() const;
     // 광선이 지형이나 벽(난간 제외)에 처음 닿는 거리. 닿지 않으면 FLT_MAX.
-    float StaticHitDistance(const Vector3 &origin, const Vector3 &direction) const;
+    // max_distance 보다 먼 곳은 찾지 않는다 (그보다 가까운 것만 쓰는 곳에서 지형 광선을 짧게)
+    float StaticHitDistance(const Vector3 &origin, const Vector3 &direction, float max_distance = 10000.f) const;
 
 public:
     GameMgr();
