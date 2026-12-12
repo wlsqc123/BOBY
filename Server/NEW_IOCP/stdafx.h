@@ -83,7 +83,8 @@ enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT, OP_DB }; // OP_DB: DB 스레드가 �
 
 // 슬롯 상태. CLOSING: 소켓은 닫았지만 걸려 있던 수신의 완료 통지를 아직 받지 못한 상태.
 // 그 통지까지 받아야 FREE 로 돌려서, 이전 연결의 늦은 통지가 새 접속자에게 가지 않게 한다.
-enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END };
+// PLST_AWAY: 게임 중 연결을 잃었고 재접속을 기다리는 중 (소켓은 닫혔지만 자리와 캐릭터 상태를 지킨다. 새 접속자에게 주지 않음)
+enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END, PLST_AWAY };
 
 enum WALL_TYPE { wall, fence };
 
@@ -176,6 +177,11 @@ struct Player
     // DB 기록 (로그인 때 비동기로 불러옴)
     bool dbLoaded = false;
     int dbPlayCount = 0, dbClears = 0, dbBestClear = 0;
+    // 재접속 (워커 스레드가 고친다)
+    unsigned long long sessionToken = 0;            // 로그인 때 발급 (SC_SESSION)
+    bool keepForReconnect = false;                  // 연결을 잃어서 닫는 중: 다 닫히면 FREE 대신 AWAY
+    std::chrono::steady_clock::time_point awayUntil{}; // 이때까지 다시 오지 않으면 게임에서 뺀다
+    std::atomic<long long> lastRecvMs{0};           // 마지막으로 받은 시각 (입력 없음 판정, 틱 스레드가 읽음)
 
     BoundingOrientedBox OOBB;
 };

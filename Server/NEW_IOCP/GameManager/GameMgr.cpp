@@ -1599,6 +1599,43 @@ Vector3 GameMgr::GetPositionToHeightMap(const float x, const float z, const floa
 
 // ---------------------------------------------------------------- 보낼 패킷
 
+int GameMgr::RebindPlayer(int oldId, int newId, const std::function<void()> &copy)
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    int slot = -1;
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i] && playerIds[i] == oldId)
+            slot = i;
+    if (slot < 0 || !isRunning || isEnding)
+        return -1;
+    copy();
+    playerIds[slot] = newId;
+    for (auto &npc : npc_)
+        if (npc.destPl == oldId)
+            npc.destPl = newId;
+
+    // 돌아온 사람에게만 지금 상태 전체. 다른 사람의 변화 기준(lastNpcs_, lastObjects_)은 건드리지 않는다
+    sc_game_start_packet start = gamestate::Zeroed<sc_game_start_packet>();
+    start.size = sizeof(start);
+    start.type = SC_GAME_START_PACKET;
+    start.zoneNumber = currentZoneLevel_;
+    start.playerIndex = slot;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        NPCInfo &n = start.npcs[i];
+        n.id = static_cast<unsigned short>(i);
+        n.position = npc_[i].CurPos;
+        n.lookDirection = npc_[i].Lookvec;
+        n.healthPoints = npc_[i].hp;
+        n.isAttack = npc_[i].attackPacketEnable;
+        n.state = npc_[i].state;
+    }
+    for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
+        start.interactions[i] = ObjectState(i);
+    Queue(slot, start);
+    return slot;
+}
+
 int GameMgr::SlotOf(int globalId) const
 {
     for (int i = 0; i < MAX_NUM_PLAYER; ++i)

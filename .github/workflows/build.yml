@@ -131,6 +131,15 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
 
+      # 재접속: 게임 중 연결을 잃으면(RST, 입력 없음) 자리를 지키고, 토큰으로 같은 자리에 돌아오는지.
+      # 정상 종료는 나간 것, 남의 토큰 / 모르는 토큰 / 유예 시간이 지난 토큰은 거절되는지 (유예 4초, 입력 없음 3초로 짧게)
+      - name: Server reconnect test (fresh TCPServer.exe)
+        id: reconnect
+        if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerReconnectTest.exe -Port 47906 -Title 'Reconnect test' -ServerDir server-debug -ServerArgs '--reconnect-grace 4 --idle-timeout 3' -TestArgs '--grace 4 --idle 3'
+
       # 플레이어 AI: 4명이 알아서 게임을 끝까지 깨는지, 리더 1명 + 엄호 3명으로도 깨는지 (서버 전체의 통합 테스트)
       - name: AI clear test (4 AI players play the whole game)
         id: aiclear
@@ -185,6 +194,7 @@ jobs:
         run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet --max-conn-per-ip 0' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
 
       # 장기 실행 테스트: 1,000명이 10분 동안 게임 20~60초 -> 나가기 -> 다시 접속을 반복한다.
+      # 나갈 때 30% 는 연결을 끊어 버리고(RST) 토큰으로 같은 게임, 같은 자리에 돌아온다 (재접속 경로도 부하 속에서 확인).
       # 끊김 / 접속 거부 / 로비에 갇힌 봇이 없고, 준비 시간 뒤 서버 메모리와 핸들이 늘지 않는지 (누수) 본다.
       - name: Soak test (1000 clients, 10 min, reconnect churn)
         id: soak
@@ -192,7 +202,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 20
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --reconnect-pct 30 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
 
       # 스트레스 테스트: 봇을 200명씩 상한 없이 늘려 가며 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
       # 서버는 --max-users 20000 으로 띄워서 서버의 접속 상한이 아니라 성능 한계에서 멈추게 한다.
@@ -239,6 +249,8 @@ jobs:
             server-47902.log
             server-47903.log
             server-47905.log
+            ServerReconnectTest.exe.log
+            server-47906.log
             crash-test-*.log
             server-47920.log
             AutoPlayTest.exe.log
@@ -285,6 +297,7 @@ jobs:
             'TestClient2D' = '${{ steps.testclient.outcome }}'
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
+            'Reconnect'    = '${{ steps.reconnect.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
             'DbTest'       = '${{ steps.dbtest.outcome }}'
             'AbuseTest'    = '${{ steps.abuse.outcome }}'

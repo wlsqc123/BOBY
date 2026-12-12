@@ -71,6 +71,7 @@ struct Config
     int churnMin = 30, churnMax = 90; // 게임에 머무는 시간 (초, 봇마다 무작위)
     double maxMemGrowthMb = 20.0;     // 준비 시간 뒤 서버 private 메모리 증가 허용치 (MB)
     double maxHandleGrowth = 100.0;   // 같은 구간의 핸들 수 증가 허용치
+    int reconnectPct = 0;             // soak: 나갈 때 이 비율(%)은 연결을 끊어 버리고(RST) 토큰으로 같은 게임에 돌아온다
     int dashboard = -1;      // -1: 스트레스면 8080, 고정 부하면 끔
     bool openBrowser = true; // Windows: 대시보드를 브라우저로 연다
     bool htmlSet = false;
@@ -98,6 +99,7 @@ struct Bot
     Clock::time_point connectAt, nextInput;
     bool connected = false, readySent = false, inGame = false, failed = false, dropped = false;
     bool stuck = false;            // soak: 접속하고 60초가 지나도 게임에 못 들어감
+    bool resuming = false;         // soak: 연결을 끊었고 토큰으로 같은 자리에 돌아가는 중
     Clock::time_point leaveAt;     // soak: 이때 스스로 나간다
     // 단계 측정: 이 봇이 그 단계에서 받은 스냅샷 수와 구간
     int curStep = -1;
@@ -137,6 +139,7 @@ std::atomic<int> g_step{-1}; // 측정 중인 단계 (-1: 측정 안 함)
 std::atomic<int> g_connected{0}, g_inGame{0}, g_failedConnect{0}, g_dropped{0};
 std::atomic<long long> g_leaves{0}, g_rejoins{0}; // soak: 스스로 나간 수, 다시 들어와 게임까지 간 수
 std::atomic<int> g_stuck{0};
+std::atomic<long long> g_drops{0}, g_resumed{0}, g_resumeFailed{0}; // soak: 일부러 끊은 수, 같은 자리로 돌아온 수, 거절된 수
 std::atomic<long long> g_bytesIn{0}, g_snapshots{0}, g_inputs{0};
 std::atomic<bool> g_stop{false};
 volatile std::sig_atomic_t g_interrupted = 0;
@@ -227,7 +230,13 @@ void RunThread(ThreadData &td)
             {
                 if (now < b.connectAt)
                     continue;
-                if (!b.session->Connect(g_cfg.ip.c_str(), g_cfg.port, b.session->Tag().c_str(), WeaponRifle))
+                if (b.resuming && b.session->SessionToken() == 0)
+                    b.resuming = false; // 서버가 토큰을 주지 않았다 (--reconnect-grace 0): 평소처럼 접속
+                const bool ok = b.resuming ? b.session->Reconnect(g_cfg.ip.c_str(), g_cfg.port)
+                                           : b.session->Connect(g_cfg.ip.c_str(), g_cfg.port, b.session->Tag().c_str(),
+                                                                WeaponRifle);
+                b.lastBytes = b.lastSnaps = 0; // 새 연결이라 세션의 카운터가 0 부터
+                if (!ok)
                 {
                     b.failed = true;
                     g_failedConnect.fetch_add(1);
@@ -239,6 +248,21 @@ void RunThread(ThreadData &td)
 
             if (g_cfg.soakMinutes > 0)
             {
+                if (b.inGame && now >= b.leaveAt && g_cfg.reconnectPct > 0 &&
+                    std::uniform_int_distribution<int>(0, 99)(b.rng) < g_cfg.reconnectPct)
+                {
+                    // 연결을 끊어 버리고(RST) 잠시 뒤 토큰으로 같은 게임, 같은 자리에 돌아간다 (세션 객체는 토큰째 유지)
+                    b.session->Abort();
+                    g_inGame.fetch_sub(1);
+                    g_connected.fetch_sub(1);
+                    g_drops.fetch_add(1);
+                    b.connected = b.inGame = b.stuck = false;
+                    b.resuming = true;
+                    b.curStep = -1;
+                    std::uniform_int_distribution<int> back(500, 3000);
+                    b.connectAt = now + std::chrono::milliseconds(back(b.rng));
+                    continue;
+                }
                 if (b.inGame && now >= b.leaveAt)
                 {
                     // 스스로 나가고 잠시 뒤 새 세션으로 다시 접속한다 (끊김으로 세지 않음)
@@ -274,6 +298,22 @@ void RunThread(ThreadData &td)
                     g_inGame.fetch_sub(1);
                 continue;
             }
+            if (b.resuming && s.State() == SessionState::Reconnecting && s.ReconnectResult() >= 0 &&
+                s.ReconnectResult() != ReconnectOk)
+            {
+                if (s.ReconnectResult() == ReconnectRetry)
+                {
+                    b.connected = false; // 서버가 이전 연결을 아직 정리 중: 잠시 뒤 다시
+                    g_connected.fetch_sub(1);
+                    s.Close(nullptr);
+                    b.connectAt = now + std::chrono::milliseconds(300);
+                    continue;
+                }
+                g_resumeFailed.fetch_add(1); // 거절됨: 평소처럼 로그인해서 로비부터
+                b.resuming = false;
+                b.readySent = false;
+                s.SendLogin();
+            }
             if (s.State() == SessionState::Lobby && !b.readySent)
             {
                 s.SetReady(true, WeaponRifle);
@@ -288,7 +328,12 @@ void RunThread(ThreadData &td)
                 {
                     std::uniform_int_distribution<int> stay(g_cfg.churnMin * 1000, (std::max)(g_cfg.churnMin, g_cfg.churnMax) * 1000);
                     b.leaveAt = now + std::chrono::milliseconds(stay(b.rng));
-                    if (b.tick > 0)
+                    if (b.resuming)
+                    {
+                        g_resumed.fetch_add(1);
+                        b.resuming = false;
+                    }
+                    else if (b.tick > 0)
                         g_rejoins.fetch_add(1);
                     if (b.stuck)
                     {
@@ -701,7 +746,7 @@ void PrintUsage()
         "usage: LoadTest [--ip 127.0.0.1] [--port 9000] [--ramp 200] [--threads N] [--input-hz 20]\n"
         "  fixed load:  [--clients 400] [--duration 60]\n"
         "  stress:      --step 200 [--max 0 (= no limit)] [--step-seconds 15] [--keep-going]\n"
-        "  soak:        --soak <minutes> --clients 1000 [--churn 30-90] [--max-mem-growth 20]\n"
+        "  soak:        --soak <minutes> --clients 1000 [--churn 30-90] [--max-mem-growth 20] [--reconnect-pct 0]\n"
         "               (clients leave after 30-90 s in a game and connect again; checks server memory / handles)\n"
         "  output:      [--server-stats <server.csv>] [--dashboard 8080 | 0] [--no-open] [--html <file.html>]\n"
         "               [--csv <per-second.csv>] [--report <table.md>]\n"
@@ -720,7 +765,8 @@ bool ParseArgs(int argc, char **argv)
         static const char *kNeedsValue[] = {"--ip",      "--port",  "--clients",      "--duration", "--step",
                                             "--max",     "--ramp",  "--step-seconds", "--threads",  "--input-hz",
                                             "--csv",     "--html",  "--server-stats", "--report",   "--map",
-                                            "--dashboard", "--soak", "--churn", "--max-mem-growth"};
+                                            "--dashboard", "--soak", "--churn", "--max-mem-growth",
+                                            "--reconnect-pct"};
         const char *v = nullptr;
         if (a == "--keep-going")
             g_cfg.keepGoing = true;
@@ -782,6 +828,8 @@ bool ParseArgs(int argc, char **argv)
             }
             else if (a == "--max-mem-growth")
                 g_cfg.maxMemGrowthMb = std::atof(v);
+            else if (a == "--reconnect-pct")
+                g_cfg.reconnectPct = (std::max)(0, (std::min)(100, std::atoi(v)));
             // --map: run-server-test.ps1 이 모든 테스트에 넘기는 인자 (여기서는 쓰지 않음)
         }
         else
@@ -1133,6 +1181,13 @@ int main(int argc, char **argv)
         std::snprintf(buf, sizeof(buf), "soak ran %.1f of %d min with %d clients: %lld leaves, %lld rejoined a game",
                       minutes_run, g_cfg.soakMinutes, wave_size, g_leaves.load(), g_rejoins.load());
         check(minutes_run >= g_cfg.soakMinutes * 0.95 && g_rejoins.load() > 0, buf);
+        if (g_cfg.reconnectPct > 0)
+        {
+            std::snprintf(buf, sizeof(buf),
+                          "%lld connections cut on purpose (RST): %lld came back to the same game with the token, %lld refused",
+                          g_drops.load(), g_resumed.load(), g_resumeFailed.load());
+            check(g_resumed.load() > 0 && g_resumeFailed.load() == 0, buf);
+        }
         std::snprintf(buf, sizeof(buf), "no unexpected disconnects or refused connections (%d dropped, %d failed)",
                       g_dropped.load(), g_failedConnect.load());
         check(g_dropped.load() == 0 && g_failedConnect.load() == 0, buf);
@@ -1160,9 +1215,10 @@ int main(int argc, char **argv)
                       ticks > 0 ? 100.0 * overruns / ticks : 0.0);
         check(soak_seconds > 0 && over_lat <= soak_seconds / 100 && low_snap <= soak_seconds / 100, buf);
         std::printf("RESULT soak clients=%d minutes=%.1f leaves=%lld rejoins=%lld dropped=%d failed=%d stuck_max=%d "
-                    "mem_growth_mb=%.1f handle_growth=%.0f\n",
+                    "mem_growth_mb=%.1f handle_growth=%.0f drops=%lld resumed=%lld resume_refused=%lld\n",
                     wave_size, minutes_run, g_leaves.load(), g_rejoins.load(), g_dropped.load(),
-                    g_failedConnect.load(), stuck_max, mem_growth, handle_growth);
+                    g_failedConnect.load(), stuck_max, mem_growth, handle_growth, g_drops.load(), g_resumed.load(),
+                    g_resumeFailed.load());
 
         // 분마다 표 (--report)
         if (!g_cfg.report.empty())

@@ -56,7 +56,9 @@ public:
 
     void Initialize();
     void acceptClient();
-    void disconnect(int p_id);
+    // connection_lost: 연결을 잃음 (수신 실패 / 리셋, 송신 실패, 입력 없음). 게임 중이면 자리를 지키고 재접속을 기다린다.
+    // false: 정상 종료(FIN)나 서버가 끊음 (도배, 로그인 시간 초과): 바로 나간 것으로 처리
+    void disconnect(int p_id, bool connection_lost = false);
     void display_error(const char *msg, int err_no);
 
     void g_worker(HANDLE h_iocp, SOCKET l_socket);
@@ -101,7 +103,11 @@ public:
     void check_login_timeouts(); // 0번 틱 스레드가 1초마다
     // 아무 스레드에서나: 워커 스레드에게 이 접속을 끊으라고 맡긴다 (IOCP 큐로). 그사이 슬롯이 새 접속자에게
     // 넘어갔으면(serial 이 다르면) 아무것도 하지 않는다.
-    void request_disconnect(int p_id, unsigned int serial, const char *reason);
+    void request_disconnect(int p_id, unsigned int serial, const char *reason, bool connection_lost = false);
+
+    // 재접속 (main 에서 스레드를 만들기 전에 설정)
+    int reconnectGraceSec = 30; // 게임 중 연결을 잃은 뒤 자리를 지키는 시간 (0 이면 재접속 없음)
+    int idleTimeoutSec = 0;     // 게임 중 이만큼 아무것도 받지 못하면 연결을 잃은 것으로 본다 (0 이면 끔)
     void run_on_worker(std::function<void()> fn);
 
 private:
@@ -126,7 +132,12 @@ private:
     std::vector<std::thread> senders_;
     void SendLoop(int index);
 
-    std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
+    std::unordered_map<unsigned long, int> ipConnections_;
+    std::unordered_map<unsigned long long, int> sessions_; // 재접속 토큰 -> 플레이어 슬롯 (워커 스레드만)
+    unsigned long long NewSessionToken();
+    void handle_reconnect(int p_id, unsigned long long token);
+    void expire_away(int p_id);
+    void forget_session(int p_id); // IP 별 접속 수 (워커 스레드만 고친다)
 
 public:
 

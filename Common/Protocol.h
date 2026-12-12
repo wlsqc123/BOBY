@@ -108,6 +108,15 @@ constexpr int SC_SHOT_PACKET = 9;
 constexpr int SC_GAME_END_PACKET = 10;
 constexpr int SC_ITEM_PACKET = 11;
 
+// 재접속 (게임 중 연결이 끊겨도 같은 자리로 돌아오기)
+//  - 로그인하면 서버가 SC_SESSION 으로 토큰을 준다.
+//  - 게임 중 연결을 "잃으면"(리셋, 송신 실패, 입력 없음) 서버는 그 자리를 graceSeconds 동안 비워 두지 않는다.
+//    정상 종료(FIN)는 나간 것으로 본다.
+//  - 새 연결의 첫 패킷으로 CS_RECONNECT(토큰)을 보내면 SC_RECONNECT_RESULT 와 SC_GAME_START(지금 상태)가 온다.
+//    실패하면 같은 연결에서 평소처럼 로그인(로비 패킷)하면 된다.
+constexpr int SC_SESSION_PACKET = 12;
+constexpr int SC_RECONNECT_RESULT_PACKET = 13;
+
 
 //client to server
 constexpr int CS_INGAME_PACKET = 1;
@@ -115,6 +124,7 @@ constexpr int CS_LOBBY_PACKET = 2;
 constexpr int CS_READY_PACKET = 3;
 constexpr int CS_LOGIN_PACKET = 4;
 constexpr int CS_SHOOT_PACKET = 5;
+constexpr int CS_RECONNECT_PACKET = 6;
 
 /////////////////////////////////////////
 
@@ -337,6 +347,42 @@ struct cs_lobby_packet
     bool isReady;
     WEAPON_TYPE weaponType;
 };
+
+// 재접속 패킷: 채움(padding) 없이 서버 / 클라이언트가 같은 배치가 되도록 8바이트 값은 8의 배수 위치에 둔다
+struct sc_session_packet
+{
+    int size;
+    int type; // SC_SESSION_PACKET
+    int graceSeconds; // 연결을 잃은 뒤 자리를 지켜 주는 시간 (0 이면 재접속 없음)
+    int reserved;
+    unsigned long long token;
+};
+static_assert(sizeof(sc_session_packet) == 24, "sc_session_packet layout");
+
+enum RECONNECT_RESULT
+{
+    ReconnectOk = 0,
+    ReconnectUnknown = 1,  // 모르는 토큰, 시간 초과, 아직 연결 중인 세션
+    ReconnectGameOver = 2, // 그사이 게임이 끝남
+    ReconnectRetry = 3,    // 서버가 아직 이전 연결을 정리하는 중: 잠시 뒤 다시
+};
+
+struct sc_reconnect_result_packet
+{
+    int size;
+    int type; // SC_RECONNECT_RESULT_PACKET
+    int result; // RECONNECT_RESULT
+    int playerIndex; // 성공이면 방 안의 내 번호 (이어서 SC_GAME_START 가 온다)
+};
+static_assert(sizeof(sc_reconnect_result_packet) == 16, "sc_reconnect_result_packet layout");
+
+struct cs_reconnect_packet
+{
+    int size;
+    int type; // CS_RECONNECT_PACKET (새 연결의 첫 패킷)
+    unsigned long long token;
+};
+static_assert(sizeof(cs_reconnect_packet) == 16, "cs_reconnect_packet layout");
 
 // 서버는 MAX_BUFFER 크기의 버퍼로 보내고 받으므로 모든 패킷이 그 안에 들어가야 한다.
 static_assert(sizeof(sc_game_start_packet) <= MAX_BUFFER, "sc_game_start_packet exceeds MAX_BUFFER");

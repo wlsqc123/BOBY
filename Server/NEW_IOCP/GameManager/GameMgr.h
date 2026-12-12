@@ -125,6 +125,9 @@ public:
     void InitGame(int id[4]);
     // 게임 중 나간 플레이어를 뺀다. 남은 플레이어 수를 돌려준다.
     int RemovePlayer(int globalId);
+    // 재접속: oldId 의 자리를 newId 에게 넘긴다 (방 락 안에서 copy 로 캐릭터 상태를 옮기고, 그 자리에 지금 상태를
+    // SC_GAME_START 로 보낸다). 성공하면 방 안의 번호, 그 자리가 없으면 -1
+    int RebindPlayer(int oldId, int newId, const std::function<void()> &copy);
     // 모두 나간 방을 멈춘다 (AI 스레드가 더 이상 Update 하지 않음). 다음 InitGame 으로 다시 쓴다.
     void EndGame();
     // DB 저장용: 게임 시작부터 지금까지(끝났으면 끝날 때까지)의 시간, 보스를 잡았는지, 클리어 시간

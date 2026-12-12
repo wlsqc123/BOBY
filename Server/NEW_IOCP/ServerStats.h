@@ -60,7 +60,11 @@ public:
     std::atomic<long long> sendsInline{0};  // 바로 끝나서 IOCP 통지 없이 처리한 WSASend
     std::atomic<long long> completions{0};  // 워커 스레드가 꺼낸 IOCP 통지 수
     std::atomic<long long> *gamePackets = nullptr; // 합치기 전 게임 패킷 수 (main 이 GameMgr::packetsQueued 를 연결)
-    std::atomic<long long> sendPoolFree{0}; // 송신 버퍼 풀에 쉬고 있는 버퍼 수 (장기 실행에서 늘기만 하는지 본다)
+    std::atomic<long long> sendPoolFree{0};
+    // 재접속
+    std::atomic<long long> connectionsKept{0}; // 게임 중 연결을 잃어 자리를 지킨 수
+    std::atomic<long long> reconnects{0}, reconnectFailed{0}, awayExpired{0}, idleDrops{0};
+    std::atomic<long long> awayPlayers{0}; // 지금 재접속을 기다리는 자리 (0번 틱 스레드가 셈) // 송신 버퍼 풀에 쉬고 있는 버퍼 수 (장기 실행에서 늘기만 하는지 본다)
 
     // ---- 설정 (main 에서 스레드를 만들기 전에)
     int reportSeconds = 5;   // 콘솔 출력 간격
@@ -185,6 +189,9 @@ public:
                         s.gamePacketsPerSec, s.wsaSendsPerSec,
                         s.wsaSendsPerSec > 0 ? s.gamePacketsPerSec / s.wsaSendsPerSec : 0.0, s.inlinePerSec,
                         s.completionsPerSec);
+            std::printf("[stats] reconnect: waiting %lld, kept %lld, came back %lld, failed %lld, expired %lld, idle drops %lld\n",
+                        awayPlayers.load(), connectionsKept.load(), reconnects.load(), reconnectFailed.load(),
+                        awayExpired.load(), idleDrops.load());
             std::printf("[stats] process: working set %.1f MB, private %.1f MB, handles %lld, send buffers pooled %lld\n",
                         s.workingSetMb, s.privateMb, s.handles, sendPoolFree.load());
             std::fflush(stdout);
@@ -277,7 +284,8 @@ private:
                            "packets_out_s,kb_out_s,sends_pending,send_failures,accepts,disconnects,db_queue,db_jobs_s,db_p99_ms,"
                            "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
                            "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms,game_packets_s,wsasend_s,send_inline_s,"
-                           "iocp_completions_s,mem_working_set_mb,mem_private_mb,handles,send_pool_free\n");
+                           "iocp_completions_s,mem_working_set_mb,mem_private_mb,handles,send_pool_free,away,connections_kept,reconnects,"
+                           "reconnect_failed,away_expired,idle_drops\n");
         std::fflush(csv_);
     }
 
@@ -290,7 +298,8 @@ private:
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
         std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
-                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.2f,%.2f,%lld,%lld\n",
+                     "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.2f,%.2f,%lld,%lld,"
+                     "%lld,%lld,%lld,%lld,%lld,%lld\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
@@ -298,7 +307,8 @@ private:
                      s.db.latencyP99, s.db.failed, s.db.dropped, s.ticks, s.phases.lockWait, s.phases.monsters,
                      s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax, s.gamePacketsPerSec,
                      s.wsaSendsPerSec, s.inlinePerSec, s.completionsPerSec, s.workingSetMb, s.privateMb, s.handles,
-                     sendPoolFree.load());
+                     sendPoolFree.load(), awayPlayers.load(), connectionsKept.load(), reconnects.load(),
+                     reconnectFailed.load(), awayExpired.load(), idleDrops.load());
         std::fflush(csv_);
     }
 

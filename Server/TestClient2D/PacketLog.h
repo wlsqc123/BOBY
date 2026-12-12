@@ -164,6 +164,7 @@ inline const char *TypeName(bool outgoing, int type)
         case CS_READY_PACKET: return "CS_READY";
         case CS_LOGIN_PACKET: return "CS_LOGIN";
         case CS_SHOOT_PACKET: return "CS_SHOOT";
+        case CS_RECONNECT_PACKET: return "CS_RECONNECT";
         default: return "CS_?";
         }
     }
@@ -177,6 +178,8 @@ inline const char *TypeName(bool outgoing, int type)
     case SC_SHOT_PACKET: return "SC_SHOT";
     case SC_ITEM_PACKET: return "SC_ITEM";
     case SC_GAME_END_PACKET: return "SC_GAME_END";
+    case SC_SESSION_PACKET: return "SC_SESSION";
+    case SC_RECONNECT_RESULT_PACKET: return "SC_RECONNECT_RESULT";
     default: return "SC_?";
     }
 }

@@ -26,6 +26,11 @@ if(WIN32)
     target_include_directories(ServerLifecycleTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerLifecycleTest PRIVATE ws2_32)
 
+    # 재접속: 게임 중 연결을 잃은 뒤 토큰으로 같은 자리에 돌아오기, 거절되는 경우, 유예 시간, 입력 없음 판정
+    add_executable(ServerReconnectTest Tests/ServerReconnectTest.cpp)
+    target_include_directories(ServerReconnectTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerReconnectTest PRIVATE ws2_32)
+
     # 플레이어 AI 4명이 실제 서버에서 게임을 끝까지 깨는지 (--escort: 리더 1명 + 엄호 3명)
     add_executable(AutoPlayTest Tests/AutoPlayTest.cpp)
     target_include_directories(AutoPlayTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

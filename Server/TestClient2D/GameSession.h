@@ -98,6 +98,7 @@ enum class SessionState
     Lobby,
     InGame,
     Ending,
+    Reconnecting, // CS_RECONNECT 를 보냈고 결과(SC_RECONNECT_RESULT)와 SC_GAME_START 를 기다리는 중
 };
 
 inline const char *ToString(SessionState s)
@@ -109,6 +110,7 @@ inline const char *ToString(SessionState s)
     case SessionState::Lobby: return "Lobby";
     case SessionState::InGame: return "InGame";
     case SessionState::Ending: return "Ending";
+    case SessionState::Reconnecting: return "Reconnecting";
     }
     return "?";
 }
@@ -168,6 +170,60 @@ public:
         Log("connected, login sent");
         return true;
     }
+
+    // --- 재접속 ---
+    // 로그인 때 서버가 준 토큰이 있으면 새 연결로 같은 자리에 돌아간다. 결과는 ReconnectResult() 로
+    // (ReconnectOk 면 이어서 SC_GAME_START 가 와서 InGame 이 된다). 실패하면 SendLogin() 으로 평소처럼 로그인한다.
+    bool Reconnect(const char *ip, int port)
+    {
+        if (session_token_ == 0)
+            return false;
+        const std::string name = name_;
+        if (!Connect(ip, port, name.c_str(), weapon_, false))
+            return false;
+        cs_reconnect_packet p{};
+        p.size = sizeof(p);
+        p.type = CS_RECONNECT_PACKET;
+        p.token = session_token_;
+        Queue(&p, sizeof(p));
+        reconnect_result_ = -1;
+        state_ = SessionState::Reconnecting;
+        Log("reconnecting with the session token");
+        return true;
+    }
+
+    // 재접속이 실패한 연결에서 평소처럼 로그인 (로비부터)
+    void SendLogin()
+    {
+        if (sock_ == kInvalidSocket)
+            return;
+        cs_lobby_packet login{};
+        login.size = sizeof(login);
+        login.type = CS_LOBBY_PACKET;
+        std::memcpy(login.name, name_, sizeof(login.name));
+        login.isReady = false;
+        login.weaponType = weapon_;
+        Queue(&login, sizeof(login));
+        state_ = SessionState::WaitingLobby;
+        Log("login sent");
+    }
+
+    // 테스트용: 정상 종료(FIN) 대신 연결을 끊어 버린다 (RST). 서버는 연결을 "잃은" 것으로 보고 자리를 지킨다
+    void Abort()
+    {
+        if (sock_ != kInvalidSocket)
+        {
+            linger lg{};
+            lg.l_onoff = 1;
+            lg.l_linger = 0;
+            setsockopt(sock_, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char *>(&lg), sizeof(lg));
+        }
+        Close("connection aborted");
+    }
+
+    unsigned long long SessionToken() const { return session_token_; }
+    int ReconnectGraceSeconds() const { return grace_seconds_; }
+    int ReconnectResult() const { return reconnect_result_; } // -1: 아직 없음
 
     void SetReady(bool ready, WEAPON_TYPE weapon)
     {
@@ -401,6 +457,35 @@ private:
             return true;
         }
 
+        if (type == SC_SESSION_PACKET)
+        {
+            if (size != static_cast<int>(sizeof(sc_session_packet)))
+                return Fail("session packet with unexpected size");
+            sc_session_packet p;
+            std::memcpy(&p, packet, sizeof(p));
+            session_token_ = p.token;
+            grace_seconds_ = p.graceSeconds;
+            return true;
+        }
+        if (type == SC_RECONNECT_RESULT_PACKET)
+        {
+            if (size != static_cast<int>(sizeof(sc_reconnect_result_packet)))
+                return Fail("reconnect result with unexpected size");
+            sc_reconnect_result_packet p;
+            std::memcpy(&p, packet, sizeof(p));
+            reconnect_result_ = p.result;
+            char msg[80];
+            if (p.result == ReconnectOk)
+            {
+                my_index_ = p.playerIndex;
+                std::snprintf(msg, sizeof(msg), "reconnected, back in slot %d", p.playerIndex);
+            }
+            else
+                std::snprintf(msg, sizeof(msg), "reconnect refused (%d)", p.result);
+            Log(msg);
+            return true;
+        }
+
         if (gamestate::IsGamePacket(type))
         {
             if (!game_.Apply(packet, size))
@@ -476,6 +561,9 @@ private:
     }
 
     std::string tag_;
+    unsigned long long session_token_ = 0; // ResetState 로 지우지 않는다 (다음 연결에서 재접속에 씀)
+    int grace_seconds_ = 0;
+    int reconnect_result_ = -1;
     socket_t sock_ = kInvalidSocket;
     RecvRingBuffer<MAX_BUFFER * 4> ring_;
     std::string out_;
