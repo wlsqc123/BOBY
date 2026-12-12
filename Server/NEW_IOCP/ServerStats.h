@@ -64,7 +64,9 @@ public:
     // 재접속
     std::atomic<long long> connectionsKept{0}; // 게임 중 연결을 잃어 자리를 지킨 수
     std::atomic<long long> reconnects{0}, reconnectFailed{0}, awayExpired{0}, idleDrops{0};
-    std::atomic<long long> awayPlayers{0}; // 지금 재접속을 기다리는 자리 (0번 틱 스레드가 셈) // 송신 버퍼 풀에 쉬고 있는 버퍼 수 (장기 실행에서 늘기만 하는지 본다)
+    std::atomic<long long> awayPlayers{0}; // 지금 재접속을 기다리는 자리 (0번 틱 스레드가 셈)
+    std::atomic<long long> workerBusyUs{0}; // IOCP 워커들이 통지를 처리하는 데 쓴 시간 (마이크로초, 모든 워커 합)
+    int workerThreads = 1; // 송신 버퍼 풀에 쉬고 있는 버퍼 수 (장기 실행에서 늘기만 하는지 본다)
 
     // ---- 설정 (main 에서 스레드를 만들기 전에)
     int reportSeconds = 5;   // 콘솔 출력 간격
@@ -153,6 +155,11 @@ public:
         s.completionsPerSec = Rate(completions, prevCompletions_, secs);
         s.gamePacketsPerSec = gamePackets ? Rate(*gamePackets, prevGamePackets_, secs) : 0.0;
         SampleProcess(s);
+        {
+            const long long busy = workerBusyUs.load();
+            s.workerBusyPct = 100.0 * (busy - prevWorkerBusy_) / (secs * 1e6 * (workerThreads > 0 ? workerThreads : 1));
+            prevWorkerBusy_ = busy;
+        }
         s.db = sample_db();
         s.dbDonePerSec = (s.db.done - prevDbDone_) / secs;
         prevDbDone_ = s.db.done;
@@ -192,6 +199,7 @@ public:
             std::printf("[stats] reconnect: waiting %lld, kept %lld, came back %lld, failed %lld, expired %lld, idle drops %lld\n",
                         awayPlayers.load(), connectionsKept.load(), reconnects.load(), reconnectFailed.load(),
                         awayExpired.load(), idleDrops.load());
+            std::printf("[stats] IOCP workers %d: busy %.0f%% (average over the threads)\n", workerThreads, s.workerBusyPct);
             std::printf("[stats] process: working set %.1f MB, private %.1f MB, handles %lld, send buffers pooled %lld\n",
                         s.workingSetMb, s.privateMb, s.handles, sendPoolFree.load());
             std::fflush(stdout);
@@ -218,6 +226,7 @@ private:
         double sendBusyPct = 0, sendDelayMax = 0; // 송신 스레드 사용률 (평균), 큐 대기 최대
         double wsaSendsPerSec = 0, inlinePerSec = 0, completionsPerSec = 0, gamePacketsPerSec = 0;
         double workingSetMb = 0, privateMb = 0; // 프로세스 메모리 (장기 실행 테스트: 새는지)
+        double workerBusyPct = 0; // IOCP 워커 사용률 (평균)
         long long handles = 0;
     };
 
@@ -285,7 +294,7 @@ private:
                            "db_failed,db_dropped,ticks,ph_lock_ms,ph_monsters_ms,ph_projectiles_ms,ph_snapshot_ms,ph_fanout_ms,"
                            "ph_send_ms,ph_wsasend_ms,send_busy_pct,send_delay_max_ms,game_packets_s,wsasend_s,send_inline_s,"
                            "iocp_completions_s,mem_working_set_mb,mem_private_mb,handles,send_pool_free,away,connections_kept,reconnects,"
-                           "reconnect_failed,away_expired,idle_drops\n");
+                           "reconnect_failed,away_expired,idle_drops,worker_busy_pct\n");
         std::fflush(csv_);
     }
 
@@ -299,7 +308,7 @@ private:
                                       .count();
         std::fprintf(csv_, "%lld,%.1f,%d,%d,%.3f,%.3f,%.3f,%lld,%.0f,%.1f,%.0f,%.1f,%lld,%lld,%lld,%lld,%lld,%.0f,%.1f,%lld,%lld,%lld,"
                      "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.2f,%.2f,%lld,%lld,"
-                     "%lld,%lld,%lld,%lld,%lld,%lld\n",
+                     "%lld,%lld,%lld,%lld,%lld,%lld,%.1f\n",
                      unix_ms, s.time,
                      s.users,
                      s.rooms, s.tickAvg, s.tickP99, s.tickMax, s.overruns, s.packetsIn, s.kbIn, s.packetsOut, s.kbOut,
@@ -308,7 +317,7 @@ private:
                      s.phases.projectiles, s.phases.snapshot, s.phases.fanout, s.phases.sendPrep, s.phases.wsaSend, s.sendBusyPct, s.sendDelayMax, s.gamePacketsPerSec,
                      s.wsaSendsPerSec, s.inlinePerSec, s.completionsPerSec, s.workingSetMb, s.privateMb, s.handles,
                      sendPoolFree.load(), awayPlayers.load(), connectionsKept.load(), reconnects.load(),
-                     reconnectFailed.load(), awayExpired.load(), idleDrops.load());
+                     reconnectFailed.load(), awayExpired.load(), idleDrops.load(), s.workerBusyPct);
         std::fflush(csv_);
     }
 
@@ -319,6 +328,7 @@ private:
     std::mutex sendLock_;
     double sendBusyMs_ = 0, sendDelayMax_ = 0;
     long long sendJobs_ = 0;
+    long long prevWorkerBusy_ = 0;
     long long prevInline_ = 0, prevCompletions_ = 0, prevGamePackets_ = 0;
     int roomsByThread_[kMaxTickThreads] = {};
     bool started_ = false;

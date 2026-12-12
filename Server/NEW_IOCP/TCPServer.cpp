@@ -66,6 +66,7 @@ int main(int argc, char *argv[])
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
     //  --shutdown-after N : N 초 뒤 정상 종료 (Ctrl+C 와 같은 경로, 테스트용)
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
+    //  --workers N      : IOCP 워커 스레드 수 (수신, 송신 완료, 접속 처리). 기본 CPU 코어 수 / 2 (1~4)
     //  --send-threads N : 게임 패킷의 WSASend 를 맡을 스레드 수 (기본 2, 0 이면 틱 스레드가 직접 보냄)
     //  --reconnect-grace N : 게임 중 연결을 잃은 플레이어의 자리를 지키는 시간 (초, 기본 30, 0 이면 재접속 없음)
     //  --idle-timeout N : 게임 중 N 초 동안 아무것도 받지 못하면 연결을 잃은 것으로 본다 (기본 0 = 끔)
@@ -81,6 +82,7 @@ int main(int argc, char *argv[])
     int shutdown_after_seconds = 0;
     int max_users = kDefaultMaxUsers;
     int send_threads = 2;
+    int worker_threads = (std::max)(1, (std::min)(4, static_cast<int>(cores) / 2));
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -115,6 +117,8 @@ int main(int argc, char *argv[])
             lobby_mgr.sendPool = false;
             lobby_mgr.skipCompletionOnSuccess = false;
         }
+        else if (arg == "--workers" && has_value)
+            worker_threads = (std::max)(1, (std::min)(32, atoi(argv[++i])));
         else if (arg == "--send-threads" && has_value)
             send_threads = (std::max)(0, (std::min)(16, atoi(argv[++i])));
         else if (arg == "--max-users" && has_value)
@@ -129,7 +133,7 @@ int main(int argc, char *argv[])
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N] [--legacy-send] [--reconnect-grace N] [--idle-timeout N] [--shutdown-after N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--workers N] [--send-threads N] [--legacy-send] [--reconnect-grace N] [--idle-timeout N] [--shutdown-after N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -145,14 +149,16 @@ int main(int argc, char *argv[])
     }
     SetCapacity(max_users);
     lobby_mgr.AllocateRooms();
-    LOG_INFO("capacity: %d players, %d rooms; %d tick thread(s), %d send thread(s) on %u cores", MAX_USERS, MAX_ROOM,
-             tick_threads, send_threads, cores);
+    LOG_INFO("capacity: %d players, %d rooms; %d IOCP worker(s), %d tick thread(s), %d send thread(s) on %u cores",
+             MAX_USERS, MAX_ROOM, worker_threads, tick_threads, send_threads, cores);
     LOG_INFO("limits: %d packets/s per connection, login timeout %d s, %d connections per IP (0 = off)",
              lobby_mgr.maxPacketsPerSec, lobby_mgr.loginTimeoutSec, lobby_mgr.maxConnPerIp);
     LOG_INFO("reconnect: keep the slot %d s after a lost connection (0 = off), in-game idle timeout %d s (0 = off)",
              lobby_mgr.reconnectGraceSec, lobby_mgr.idleTimeoutSec);
     g_stats.tickThreads = tick_threads;
     g_stats.sendThreads = send_threads;
+    g_stats.workerThreads = worker_threads;
+    lobby_mgr.workerThreads = worker_threads;
     g_stats.gamePackets = &GameMgr::packetsQueued;
     LOG_INFO("send: %d send thread(s), merge per player %s, buffer pool %s, skip IOCP on success %s", send_threads,
              GameMgr::mergePackets ? "on" : "off", lobby_mgr.sendPool ? "on" : "off",
@@ -236,9 +242,10 @@ int main(int argc, char *argv[])
             LOG_INFO("[db] memory DB with %d ms per query", db_latency_ms);
     }
 
-    vector<thread> worker_threads;
-    for (int i = 0; i < 1; ++i)
-        worker_threads.emplace_back(lobby, h_iocp, listenSocket);
+    lobby_mgr.SetListenSocket(listenSocket);
+    vector<thread> worker_list;
+    for (int i = 0; i < worker_threads; ++i)
+        worker_list.emplace_back(lobby, h_iocp, listenSocket);
 
     lobby_mgr.StartSenders();
     vector<thread> tick_thread_list;
@@ -256,7 +263,7 @@ int main(int argc, char *argv[])
     }
 
     // 정상 종료: 워커가 게임 결과를 DB 큐에 넣고 연결을 닫으면 끝난다 -> 틱 / 송신 스레드 -> DB 큐 비우기 -> 로그
-    for (auto &th : worker_threads)
+    for (auto &th : worker_list)
         th.join();
     const auto stop_start = std::chrono::steady_clock::now();
     lobby_mgr.StopThreads();

@@ -441,6 +441,7 @@ struct ServerRow
     double gamePackets = -1, wsaSends = 0, completions = 0; // 초당 게임 패킷, WSASend 호출, IOCP 통지
     double workingSetMb = -1, privateMb = -1;
     long long handles = -1, sendPool = -1;
+    double workerBusyPct = -1; // IOCP 워커 사용률 (서버 CSV 에 있을 때)
 };
 
 // 서버가 계속 쓰고 있는 CSV 의 새 줄만 읽는다 (1초마다 불러도 파일 전체를 다시 읽지 않게)
@@ -509,6 +510,8 @@ public:
                 r.wsaSends = std::atof(c[32].c_str());
                 r.completions = std::atof(c[34].c_str());
             }
+            if (c.size() >= 46)
+                r.workerBusyPct = std::atof(c[45].c_str());
             if (c.size() >= 39)
             {
                 r.workingSetMb = std::atof(c[35].c_str());
@@ -540,6 +543,7 @@ struct StepResult
     double phases[dash::kPhases] = {};
     double sendBusyPct = -1, sendDelayMax = 0; // 송신 스레드 사용률 (단계 최대), 큐 대기 최대
     double gamePackets = -1, wsaSends = 0, completions = 0; // 초당 (단계 평균)
+    double workerBusyPct = -1; // IOCP 워커 사용률 (단계 최대)
     std::string broken; // 넘은 기준 (비어 있으면 통과)
 };
 
@@ -590,6 +594,8 @@ void AttachServer(StepResult &r, const std::vector<ServerRow> &rows)
                 r.phases[i] += row.phases[i] * row.ticks; // 틱 수로 가중 평균
             phase_ticks += row.ticks;
         }
+        if (row.workerBusyPct >= 0)
+            r.workerBusyPct = (std::max)(r.workerBusyPct, row.workerBusyPct);
         if (row.gamePackets >= 0)
         {
             r.gamePackets = (r.gamePackets < 0 ? 0 : r.gamePackets) + row.gamePackets;
@@ -1296,6 +1302,8 @@ int main(int argc, char **argv)
         if (r.gamePackets >= 0)
             std::printf(" | game packets %.0f/s, WSASend %.0f/s, IOCP completions %.0f/s", r.gamePackets, r.wsaSends,
                         r.completions);
+        if (r.workerBusyPct >= 0)
+            std::printf(" | IOCP workers busy max %.0f%%", r.workerBusyPct);
         std::printf("\n");
     }
     if (!g_cfg.report.empty())
