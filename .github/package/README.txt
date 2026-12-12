@@ -71,6 +71,12 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    그때는 접속 거부로 멈춥니다. 늘리려면 관리자 명령 프롬프트에서:
      netsh int ipv4 set dynamicport tcp start=10000 num=55000
 
+서버 끄기
+---------
+- 서버 창에서 Ctrl+C (또는 창 닫기): 새 접속을 막고, 모든 연결을 정상 종료(FIN)하고, 진행 중인 게임 결과를
+  DB 에 저장한 뒤 끝납니다. 로그 마지막 줄: "[shutdown] done in ... ms: N games saved on shutdown".
+- 창을 닫는 경우 Windows 는 약 5초만 기다려 주므로 Ctrl+C 를 권장합니다.
+
 재접속
 ------
 - 게임 중 연결을 잃으면(리셋, 송신 실패, --idle-timeout 동안 아무것도 받지 못함) 서버가 그 자리를 30초 지킵니다
