@@ -758,6 +758,10 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial, int len)
     const PL_STATE state = arr_player[p_id].m_state;
     if (state == PLST_FREE || state == PLST_CLOSING || state == PLST_AWAY)
         return;
+    // 종료 중: 이미 FIN 을 보낸(shutdown(SD_SEND)) 소켓이라 WSASend 는 실패한다. 그 실패를 "연결을 잃음"으로 처리해
+    // 클라이언트가 닫기 전에 소켓을 닫으면 RST 가 된다 (CI 에서 4개 중 1개). 종료 중에는 아무것도 보내지 않는다
+    if (shuttingDown_.load())
+        return;
     if (expected_serial != kAnySerial && arr_player[p_id].connSerial != expected_serial)
         return; // 큐에 있는 동안 끊기고 다른 접속자가 이 슬롯을 받았다
 
