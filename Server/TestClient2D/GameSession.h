@@ -61,6 +61,17 @@ inline void Cleanup()
 #endif
 }
 
+// 정상 종료: 먼저 FIN 을 보낸다. 읽지 않은 데이터가 남은 채 바로 닫으면 운영체제가 RST 를 보내서,
+// 서버는 "연결을 잃음"(재접속 대기)으로 본다. shutdown 으로 FIN 이 먼저 가면 서버는 "나감" 으로 처리한다
+inline void ShutdownSend(socket_t s)
+{
+#ifdef _WIN32
+    shutdown(s, SD_SEND);
+#else
+    shutdown(s, SHUT_WR);
+#endif
+}
+
 inline void CloseSocket(socket_t s)
 {
 #ifdef _WIN32
@@ -218,7 +229,9 @@ public:
             lg.l_linger = 0;
             setsockopt(sock_, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char *>(&lg), sizeof(lg));
         }
+        aborting_ = true;
         Close("connection aborted");
+        aborting_ = false;
     }
 
     unsigned long long SessionToken() const { return session_token_; }
@@ -283,6 +296,8 @@ public:
     {
         if (sock_ != kInvalidSocket)
         {
+            if (!aborting_)
+                net::ShutdownSend(sock_); // FIN 먼저 (정상 종료로 보이게)
             net::CloseSocket(sock_);
             sock_ = kInvalidSocket;
             if (reason && *reason)
@@ -564,6 +579,7 @@ private:
     unsigned long long session_token_ = 0; // ResetState 로 지우지 않는다 (다음 연결에서 재접속에 씀)
     int grace_seconds_ = 0;
     int reconnect_result_ = -1;
+    bool aborting_ = false;
     socket_t sock_ = kInvalidSocket;
     RecvRingBuffer<MAX_BUFFER * 4> ring_;
     std::string out_;
