@@ -137,6 +137,10 @@ private:
     bool workerExit_ = false;     // 워커 스레드만
     SOCKET listenSocket_ = INVALID_SOCKET;
     void BeginShutdown();         // 워커 스레드
+    // 종료 중: FIN 을 보낸 뒤 클라이언트가 닫을 때까지 기다린다 (바로 closesocket 하면 받지 않은 입력이 남아 RST 가 된다)
+    bool draining_ = false;
+    GameClock::time_point drainDeadline_{}, lastDrainCheck_{};
+    void CheckDrain();            // 워커 스레드
     std::mutex sendPoolLock_;
     std::vector<EX_OVER *> sendPool_;
     EX_OVER *AcquireSendOver();

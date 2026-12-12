@@ -148,16 +148,24 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 
     while (!workerExit_)
     {
+        if (draining_)
+        {
+            CheckDrain();
+            if (workerExit_)
+                break;
+        }
         DWORD num_bytes = 0;
         ULONG_PTR ikey = 0;
         WSAOVERLAPPED *over = nullptr;
 
-        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, INFINITE);
+        // 종료 중에는 0.1초마다 깨어나 클라이언트가 다 닫았는지 본다
+        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, draining_ ? 100 : INFINITE);
         ++g_stats.completions;
         if (over == nullptr)
         {
-            // 완료된 작업 없이 실패 (IOCP 자체 오류)
-            display_error("GQCS : ", WSAGetLastError());
+            // 완료된 작업 없이 실패 (IOCP 자체 오류, 또는 종료 중 대기 시간 초과)
+            if (!draining_)
+                display_error("GQCS : ", WSAGetLastError());
             continue;
         }
 
@@ -628,13 +636,46 @@ void LobbyMgr::BeginShutdown()
         }
         else if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
         {
+            // 소켓은 아직 닫지 않는다: 클라이언트가 FIN 을 받고 닫으면 수신이 0 바이트로 끝나고, 그때 평소처럼
+            // disconnect -> leave_room 이 게임 결과를 DB 큐에 넣는다. 오래 걸리면 CheckDrain 이 직접 닫는다.
             savedOnShutdown += st == PLST_INGAME ? 1 : 0;
-            disconnect(i, false); // 게임 중이면 leave_room 이 결과를 DB 큐에 넣는다
             ++closed;
         }
     }
-    LOG_INFO("[shutdown] closed %d connections, %d games queued for saving", closed, savedOnShutdown);
-    workerExit_ = true; // 이 통지를 마치면 워커 루프가 끝난다
+    LOG_INFO("[shutdown] sent FIN to %d connections (%d in a game), waiting up to 3 s for them to close", closed,
+             savedOnShutdown);
+    draining_ = true;
+    drainDeadline_ = GameClock::now() + chrono::seconds(3);
+    CheckDrain();
+}
+
+void LobbyMgr::CheckDrain()
+{
+    // 워커 스레드. 남은 연결이 없거나 시간이 다 되면 남은 것을 닫고 워커를 끝낸다
+    const auto now = GameClock::now();
+    if (now - lastDrainCheck_ < chrono::milliseconds(100) && now < drainDeadline_)
+        return;
+    lastDrainCheck_ = now;
+    int open = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        const PL_STATE st = arr_player[i].m_state;
+        open += (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME || st == PLST_CLOSING) ? 1 : 0;
+    }
+    if (open > 0 && now < drainDeadline_)
+        return;
+    int forced = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        const PL_STATE st = arr_player[i].m_state;
+        if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
+        {
+            disconnect(i, false); // 게임 중이면 결과를 DB 큐에 넣는다
+            ++forced;
+        }
+    }
+    LOG_INFO("[shutdown] connections closed: %d forced after the wait", forced);
+    workerExit_ = true;
 }
 
 void LobbyMgr::StopThreads()
@@ -801,6 +842,8 @@ int ExpectedPacketSize(PL_STATE state)
 
 void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 {
+    if (shuttingDown_.load())
+        return; // 종료 중: 새 로그인 / Ready / 재접속을 받지 않는다 (게임 입력도 더는 의미 없음)
     // 패킷 크기가 지금 상태에서 받을 구조체와 다르면 버린다.
     // (작은 패킷을 큰 구조체로 읽으면 수신 버퍼 밖을 읽게 된다)
     {
