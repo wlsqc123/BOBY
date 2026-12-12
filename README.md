@@ -96,7 +96,7 @@ server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-u
 testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 ```
 
-주요 서버 옵션: `--reconnect-grace N` (기본 30), `--idle-timeout N`, `--tick-threads N`, `--send-threads N` (기본 2), `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
+주요 서버 옵션: `--workers N` (IOCP 워커, 기본 1), `--reconnect-grace N` (기본 30), `--idle-timeout N`, `--tick-threads N`, `--send-threads N` (기본 2), `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
 전체 목록과 3D 클라이언트 실행 방법은 `.github/package/README.txt` (zip 안의 README) 에 있습니다.
 
 ### 직접 빌드

@@ -2,6 +2,7 @@
 #include "../GameManager/GameMgr.h"
 #include "../DB/DBWorker.h"
 #include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -83,6 +84,15 @@ public:
     int sendThreads = 2;
     void StartSenders(); // main 에서 틱 스레드보다 먼저
 
+    // IOCP 워커 스레드 수 (--workers). 완료 통지(수신, 송신 완료, 접속)를 여러 스레드가 나눠 처리한다.
+    //  - 자주 일어나는 일: 게임 중 입력(방 락), 수신 패킷 조립(플레이어마다 수신이 하나씩만 걸려 있어 저절로 순서대로),
+    //    송신 완료 -> 락 없이 / 방 락만으로 여러 워커가 동시에
+    //  - 드문 일: 접속, 로비 패킷, 끊기, 재접속, DB 결과, 만료 -> lobbyMutex_ 하나로 한 번에 하나씩
+    //    (예전에 "워커 스레드만 고친다" 였던 상태: 로비 / 방 배정, 세션 토큰, IP 별 접속 수, 접속 상태 바꾸기)
+    //  - 락 순서: lobbyMutex_ -> 플레이어 락(m_slock) -> 방 락. 플레이어 락이나 방 락을 잡은 채 lobbyMutex_ 를 잡지 않는다
+    int workerThreads = 1;
+    void SetListenSocket(SOCKET s) { listenSocket_ = s; } // main 에서 워커를 만들기 전에
+
     // 정상 종료 (Ctrl+C, 콘솔 닫기, --shutdown-after). 어느 스레드에서나 부를 수 있다.
     //  1) 워커: 새 접속을 막고, 게임 중 / 재접속 대기 플레이어의 결과를 DB 큐에 넣고, 모든 연결을 FIN 으로 닫고 루프를 끝낸다
     //  2) main: 틱 스레드, 송신 스레드를 멈추고(StopThreads), DB 큐를 다 처리한 뒤 끝난다
@@ -91,6 +101,7 @@ public:
     bool ShuttingDown() const { return shuttingDown_.load(); }
     int savedOnShutdown = 0; // 종료하며 저장한 게임 수 (워커가 셈, 로그용)
     void process_packet(int p_id, unsigned char *p_buf);
+    void process_packet_locked(int p_id, unsigned char *p_buf); // 로비 상태면 lobbyMutex_ 를 잡은 채로
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
     sc_lobby_packet get_packet(int r_id);
@@ -134,11 +145,12 @@ private:
     };
     std::unique_ptr<SendQueue[]> sendQueues_;
     std::atomic<bool> shuttingDown_{false}, stopTicks_{false}, stopSenders_{false};
-    bool workerExit_ = false;     // 워커 스레드만
+    std::atomic<bool> workerExit_{false};
+    std::recursive_mutex lobbyMutex_; // 위 "드문 일" 전부 (disconnect 는 이 락을 잡고 부른다)
     SOCKET listenSocket_ = INVALID_SOCKET;
     void BeginShutdown();         // 워커 스레드
     // 종료 중: FIN 을 보낸 뒤 클라이언트가 닫을 때까지 기다린다 (바로 closesocket 하면 받지 않은 입력이 남아 RST 가 된다)
-    bool draining_ = false;
+    std::atomic<bool> draining_{false};
     GameClock::time_point drainDeadline_{}, lastDrainCheck_{};
     void CheckDrain();            // 워커 스레드
     std::mutex sendPoolLock_;

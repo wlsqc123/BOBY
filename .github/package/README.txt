@@ -48,6 +48,7 @@ veles\Veles.exe             3D 클라이언트 (Debug)
     --max-conn-per-ip 0: 봇이 모두 같은 IP 라서 IP 당 접속 제한을 끈다
     --tick-threads N: 방 갱신을 나눠 맡을 스레드 수. 기본은 CPU 코어 수 - 1
     --send-threads N: 게임 패킷의 WSASend 를 맡을 스레드 수. 기본 2, 0 이면 틱 스레드가 직접 보냄
+    --workers N: IOCP 워커 스레드 수. 기본 1 ([stats] 의 "IOCP workers busy" 가 높으면 늘린다)
     --legacy-send: 송신 최적화(패킷 합치기, 버퍼 풀, IOCP 통지 생략)를 끈다. 비교용)
 2. 다른 창에서 (testclient 폴더):
    - 고정 부하:   LoadTest.exe --clients 400 --duration 60

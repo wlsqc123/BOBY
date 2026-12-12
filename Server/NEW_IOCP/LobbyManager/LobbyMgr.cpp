@@ -144,16 +144,17 @@ void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db
 void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 {
     LOG_INFO("IOCP worker thread running");
-    listenSocket_ = l_socket;
+    using LobbyLock = std::lock_guard<std::recursive_mutex>;
 
     while (!workerExit_)
     {
         if (draining_)
         {
+            LobbyLock lobby(lobbyMutex_);
             CheckDrain();
-            if (workerExit_)
-                break;
         }
+        if (workerExit_)
+            break;
         DWORD num_bytes = 0;
         ULONG_PTR ikey = 0;
         WSAOVERLAPPED *over = nullptr;
@@ -173,27 +174,51 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
         // 같은 키를 써서, 예전에는 0번 플레이어의 오류와 접속 종료가 무시됐다.
         const int key = static_cast<int>(ikey);
         auto ex_over = reinterpret_cast<EX_OVER *>(over);
+        const auto busy_start = chrono::steady_clock::now();
+        struct BusyMeter // 이 통지를 처리한 시간 (워커 사용률)
+        {
+            chrono::steady_clock::time_point start;
+            ~BusyMeter()
+            {
+                g_stats.workerBusyUs +=
+                    chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - start).count();
+            }
+        } busy_meter{busy_start};
 
         switch (ex_over->m_op)
         {
         case OP_DB:
         {
             // DB 결과 콜백 (로그인 기록 등). 로비 / 플레이어 상태는 워커 스레드에서만 고친다.
+            // DB 결과와 다른 스레드가 넘긴 일(run_on_worker)은 로비 / 접속 상태를 고치므로 로비 락 안에서
             auto *done = static_cast<DbCompletion *>(ex_over);
-            done->fn();
+            {
+                LobbyLock lobby(lobbyMutex_);
+                done->fn();
+            }
             delete done;
             break;
         }
         case OP_RECV:
         {
             Player &pl = arr_player[key];
-            pl.m_recvPending = false;
+            // 이 수신을 처리하는 동안 m_recvPending 은 true 그대로 둔다: 다른 워커가 이 연결을 끊어도(송신 실패 등)
+            // 슬롯은 CLOSING 에 머물고, 처리를 마친 이 워커가 다시 받지 않고 정리를 끝낸다 (do_recv).
+            // 그래서 처리 중에 슬롯이 FREE 가 되어 새 접속자에게 넘어가는 일이 없다.
+            auto finish_closed = [&](bool connection_lost) {
+                LobbyLock lobby(lobbyMutex_);
+                {
+                    lock_guard<mutex> gl{pl.m_slock};
+                    pl.m_recvPending = false;
+                }
+                disconnect(key, connection_lost);
+            };
 
             // 0 바이트: 상대가 연결을 정상 종료. 실패: 연결 끊김. CLOSING: 닫는 중이던 연결의 마지막 통지
             if (FALSE == ret || 0 == num_bytes || pl.m_state == PLST_CLOSING || pl.m_state == PLST_FREE)
             {
                 // 수신 실패(리셋 등)는 연결을 잃은 것, 0 바이트는 상대가 정상 종료한 것
-                disconnect(key, FALSE == ret);
+                finish_closed(FALSE == ret);
                 break;
             }
             pl.lastRecvMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
@@ -234,7 +259,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             if (!valid)
             {
                 LOG_WARN("player %d: invalid packet size, disconnect", key);
-                disconnect(key);
+                finish_closed(false);
                 break;
             }
             if (flooded)
@@ -242,13 +267,12 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                 ++g_stats.floodKicks;
                 LOG_WARN("player %d (%s): more than %d packets/s, disconnect (flood)", key, pl.name,
                          maxPacketsPerSec);
-                disconnect(key);
+                finish_closed(false);
                 break;
             }
 
-            // 처리 중에 끊겼으면 (송신 실패 등) 다시 받지 않는다
-            if (pl.m_state != PLST_CLOSING && pl.m_state != PLST_FREE)
-                do_recv(key);
+            // 다시 받는다. 처리 중에 다른 워커가 끊었으면 do_recv 가 받지 않고 정리를 끝낸다
+            do_recv(key);
             break;
         }
         case OP_SEND:
@@ -259,12 +283,16 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             if (FALSE == ret)
                 ++g_stats.sendFailures;
             if (FALSE == ret && arr_player[key].m_socket == ex_over->m_csocket)
+            {
+                LobbyLock lobby(lobbyMutex_);
                 disconnect(key, true);
+            }
             ReleaseSendOver(ex_over);
             break;
         }
         case OP_ACCEPT:
         {
+            LobbyLock lobby(lobbyMutex_); // 빈 슬롯 찾기, IP 별 접속 수
             if (FALSE == ret)
             {
                 display_error("AcceptEx : ", WSAGetLastError());
@@ -315,7 +343,9 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
                 }
             }
 
-            // 다음 접속을 기다린다
+            // 다음 접속을 기다린다 (종료 중이면 리슨 소켓이 닫혔으므로 걸지 않는다)
+            if (shuttingDown_.load())
+                break;
             memset(&ex_over->m_over, 0, sizeof(ex_over->m_over));
             SOCKET c_socket = WSASocket(AF_INET, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED);
             ex_over->m_csocket = c_socket;
@@ -545,17 +575,28 @@ void LobbyMgr::display_error(const char *msg, int err_no)
 
 void LobbyMgr::do_recv(int key)
 {
+    // 수신을 하나 건다. 플레이어 락 안에서 상태를 보고 걸어서, 그사이 다른 워커가 끊었으면(CLOSING) 걸지 않고
+    // 정리를 끝낸다 (m_recvPending 을 내리고 disconnect 가 FREE / AWAY 로).
+    Player &pl = arr_player[key];
+    std::unique_lock<mutex> gl{pl.m_slock};
+    auto give_up = [&](bool log_full) {
+        pl.m_recvPending = false;
+        gl.unlock();
+        if (log_full)
+            LOG_WARN("player %d: receive buffer full, disconnect", key);
+        std::lock_guard<std::recursive_mutex> lobby(lobbyMutex_);
+        disconnect(key);
+    };
+    const PL_STATE st = pl.m_state;
+    if (st == PLST_CLOSING || st == PLST_FREE || st == PLST_AWAY)
+        return give_up(false);
+
     // 링 버퍼의 빈 공간을 받는다. write 위치가 버퍼 끝 근처면 [write~끝], [0~read] 두 구간이 된다.
     char *bufs[2];
     int lens[2];
     int buf_count = arr_player[key].m_recv_ring.GetWritableRegions(bufs, lens);
     if (0 == buf_count)
-    {
-        // 패킷 최대 크기가 버퍼 크기 이하라서 정상이라면 일어나지 않는다.
-        LOG_WARN("player %d: receive buffer full, disconnect", key);
-        disconnect(key);
-        return;
-    }
+        return give_up(true); // 패킷 최대 크기가 버퍼 크기 이하라서 정상이라면 일어나지 않는다
     for (int i = 0; i < buf_count; ++i)
     {
         arr_player[key].m_recv_over.m_wsabuf[i].buf = bufs[i];
@@ -582,9 +623,8 @@ void LobbyMgr::do_recv(int key)
         if (WSA_IO_PENDING != err_no)
         {
             // 바로 실패하면 완료 통지가 오지 않는다
-            arr_player[key].m_recvPending = false;
             display_error("WSARecv : ", err_no);
-            disconnect(key);
+            give_up(false);
         }
     }
 }
@@ -681,6 +721,8 @@ void LobbyMgr::CheckDrain()
     }
     LOG_INFO("[shutdown] connections closed: %d forced after the wait", forced);
     workerExit_ = true;
+    for (int i = 0; i < workerThreads; ++i)
+        run_on_worker([] {}); // GQCS 에서 기다리는 다른 워커를 깨워 끝나게 한다
 }
 
 void LobbyMgr::StopThreads()
@@ -853,6 +895,18 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 {
     if (shuttingDown_.load())
         return; // 종료 중: 새 로그인 / Ready / 재접속을 받지 않는다 (게임 입력도 더는 의미 없음)
+    // 게임 중 입력(대부분의 패킷)은 로비 락 없이 방 락만으로. 로비 / 로그인 / 재접속은 로비 락 안에서
+    if (arr_player[p_id].m_state == PLST_INGAME)
+    {
+        process_packet_locked(p_id, p_buf);
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lobby(lobbyMutex_);
+    process_packet_locked(p_id, p_buf);
+}
+
+void LobbyMgr::process_packet_locked(int p_id, unsigned char *p_buf)
+{
     // 패킷 크기가 지금 상태에서 받을 구조체와 다르면 버린다.
     // (작은 패킷을 큰 구조체로 읽으면 수신 버퍼 밖을 읽게 된다)
     {
@@ -990,8 +1044,14 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
     case PLST_INGAME:
     {
         // 입력만 반영한다. 상태는 응답으로 보내지 않고, AI 스레드가 30Hz 로 방 전체에 스냅샷을 보낸다.
-        const int r_id = arr_player[p_id].r_id;
-        arr_game[r_id].ProcessPacket(p_id, p_buf);
+        // 방 번호는 다른 워커가 바꿀 수 있어(게임에서 나감) 플레이어 락 안에서 읽는다
+        int r_id;
+        {
+            lock_guard<mutex> gl{arr_player[p_id].m_slock};
+            r_id = arr_player[p_id].r_id;
+        }
+        if (r_id >= 0 && r_id < MAX_ROOM)
+            arr_game[r_id].ProcessPacket(p_id, p_buf);
         break;
     }
     }
@@ -1064,7 +1124,10 @@ void LobbyMgr::leave_room(int p_id, PL_STATE previous)
     auto &pl = room.pl;
     pl.erase(std::remove_if(pl.begin(), pl.end(), [p_id](const LOBBY_PLAYER_INFO &info) { return info.id == p_id; }),
              pl.end());
-    arr_player[p_id].r_id = -1;
+    {
+        lock_guard<mutex> gl{arr_player[p_id].m_slock};
+        arr_player[p_id].r_id = -1;
+    }
 
     if (previous == PLST_INLOBBY)
     {
