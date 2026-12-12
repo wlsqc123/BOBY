@@ -14,6 +14,27 @@ using namespace chrono;
 
 
 LobbyMgr lobby_mgr;
+
+// Ctrl+C / Ctrl+Break / 콘솔 창 닫기 / 로그오프: 정상 종료를 요청한다 (게임 결과 저장, 연결 정리, DB 큐 비우기)
+BOOL WINAPI OnConsoleCtrl(DWORD type)
+{
+    switch (type)
+    {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+        lobby_mgr.RequestShutdown("Ctrl+C");
+        return TRUE;
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        // 이 함수가 돌아가면 Windows 가 프로세스를 끝내므로, 정리할 시간을 준다 (Windows 는 약 5초까지 기다림)
+        lobby_mgr.RequestShutdown("console closed");
+        Sleep(4500);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
 HANDLE h_iocp;
 
 void AI(int index, int count)
@@ -43,6 +64,7 @@ int main(int argc, char *argv[])
     //  --max-packets-per-sec N : 접속 하나가 초당 보낼 수 있는 패킷 (넘으면 끊음, 0: 제한 없음). 기본 240
     //  --login-timeout N       : 접속 후 N 초 안에 로그인하지 않으면 끊음 (0: 없음). 기본 10
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
+    //  --shutdown-after N : N 초 뒤 정상 종료 (Ctrl+C 와 같은 경로, 테스트용)
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
     //  --send-threads N : 게임 패킷의 WSASend 를 맡을 스레드 수 (기본 2, 0 이면 틱 스레드가 직접 보냄)
     //  --reconnect-grace N : 게임 중 연결을 잃은 플레이어의 자리를 지키는 시간 (초, 기본 30, 0 이면 재접속 없음)
@@ -56,6 +78,7 @@ int main(int argc, char *argv[])
     int db_latency_ms = 0;
     std::string log_path;
     int crash_test_seconds = 0;
+    int shutdown_after_seconds = 0;
     int max_users = kDefaultMaxUsers;
     int send_threads = 2;
     for (int i = 1; i < argc; ++i)
@@ -98,13 +121,15 @@ int main(int argc, char *argv[])
             max_users = (std::max)(4, atoi(argv[++i]));
         else if (arg == "--crash-test" && has_value)
             crash_test_seconds = (std::max)(0, atoi(argv[++i]));
+        else if (arg == "--shutdown-after" && has_value)
+            shutdown_after_seconds = (std::max)(0, atoi(argv[++i]));
         else if (arg == "--tick-threads" && has_value)
             tick_threads = (std::max)(1, (std::min)(64, atoi(argv[++i])));
         else
             port = atoi(argv[i]);
         if (port <= 0 || port > 65535)
         {
-            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N] [--legacy-send] [--reconnect-grace N] [--idle-timeout N]"
+            cout << "usage: TCPServer [port] [--cheats] [--stats file.csv] [--stats-interval N] [--quiet] [--tick-threads N] [--db memory|odbc:...] [--db-latency-ms N] [--log file] [--max-packets-per-sec N] [--login-timeout N] [--max-conn-per-ip N] [--crash-test N] [--max-users N] [--send-threads N] [--legacy-send] [--reconnect-grace N] [--idle-timeout N] [--shutdown-after N]"
                  << "  (default port " << SERVERPORT << ")" << endl;
             return 1;
         }
@@ -220,11 +245,32 @@ int main(int argc, char *argv[])
     for (int i = 0; i < tick_threads; ++i)
         tick_thread_list.emplace_back(AI, i, tick_threads);
 
+    SetConsoleCtrlHandler(OnConsoleCtrl, TRUE);
+    if (shutdown_after_seconds > 0)
+    {
+        LOG_INFO("the server will shut down in %d s (--shutdown-after)", shutdown_after_seconds);
+        std::thread([shutdown_after_seconds] {
+            std::this_thread::sleep_for(std::chrono::seconds(shutdown_after_seconds));
+            lobby_mgr.RequestShutdown("--shutdown-after");
+        }).detach();
+    }
+
+    // 정상 종료: 워커가 게임 결과를 DB 큐에 넣고 연결을 닫으면 끝난다 -> 틱 / 송신 스레드 -> DB 큐 비우기 -> 로그
     for (auto &th : worker_threads)
         th.join();
+    const auto stop_start = std::chrono::steady_clock::now();
+    lobby_mgr.StopThreads();
     for (auto &th : tick_thread_list)
         th.join();
-
-    closesocket(listenSocket);
+    const long long queued = lobby_mgr.db.Queued();
+    lobby_mgr.db.Stop(); // 남은 DB 작업(게임 결과 저장)을 모두 처리한 뒤 멈춘다
+    LOG_INFO("[shutdown] done in %lld ms: %d games saved on shutdown, DB jobs left at stop %lld, done %lld, failed %lld, "
+             "dropped %lld",
+             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - stop_start)
+                                        .count()),
+             lobby_mgr.savedOnShutdown, queued, lobby_mgr.db.Done(), lobby_mgr.db.Failed(), lobby_mgr.db.Dropped());
+    g_log.Stop();
     WSACleanup();
+    return 0;
 }

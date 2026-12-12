@@ -104,7 +104,7 @@ const balance::MonsterStats &MonsterBalance(Monster mob)
     return mob == MAGMA ? balance::kMagma : mob == GOLEM ? balance::kGolem : balance::kOgre;
 }
 
-float SecondsBetween(chrono::system_clock::time_point from, chrono::system_clock::time_point to)
+float SecondsBetween(GameClock::time_point from, GameClock::time_point to)
 {
     return chrono::duration<float>(to - from).count();
 }
@@ -193,7 +193,7 @@ GameMgr::GameMgr():
     currentZoneLevel_(0),
     roomId(0),
     playerIds{},
-    currentUpdateTime(chrono::system_clock::now())
+    currentUpdateTime(GameClock::now())
 {
 }
 
@@ -206,7 +206,7 @@ void GameMgr::InitGame(int id[4])
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);
     const mapdata::MapData &map = world_->data;
-    const auto now = chrono::system_clock::now();
+    const auto now = GameClock::now();
 
     // 같은 방을 다시 쓸 때 이전 게임의 상태가 남지 않게 비운다
     npc_.clear();
@@ -481,7 +481,7 @@ int GameMgr::RemovePlayer(int globalId)
 void GameMgr::SessionInfo(int &playSeconds, bool &cleared, int &clearSeconds) const
 {
     std::lock_guard<std::mutex> room_lock(roomLock_);
-    const auto until = isEnding ? endTime : chrono::system_clock::now();
+    const auto until = isEnding ? endTime : GameClock::now();
     playSeconds = static_cast<int>(chrono::duration_cast<chrono::seconds>(until - startTime).count());
     cleared = isEnding;
     clearSeconds = isEnding ? playSeconds : 0;
@@ -584,7 +584,7 @@ void GameMgr::UpdateLocked(TickPhases *phases)
 {
     auto mark = chrono::steady_clock::now();
     const mapdata::PhysicsConfig &physics = world_->data.physics;
-    const auto now = chrono::system_clock::now();
+    const auto now = GameClock::now();
     // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
     const float dt = (std::min)((std::max)(SecondsBetween(currentUpdateTime, now), 0.f), 0.1f);
     updateSeconds_ = dt; // TracePlayer 의 이동량에 사용 (몬스터, 투사체, 낙석 속도는 모두 초당)
@@ -621,7 +621,7 @@ void GameMgr::UpdateLocked(TickPhases *phases)
 
         case Dead:
         {
-            if (chrono::system_clock::now() - npc_[n_id].time_death > chrono::milliseconds(2000))
+            if (GameClock::now() - npc_[n_id].time_death > chrono::milliseconds(2000))
             {
                 npc_[n_id].CurPos.x = -1000.f;
                 npc_[n_id].CurPos.z = -1000.f;
@@ -665,7 +665,7 @@ void GameMgr::UpdateLocked(TickPhases *phases)
             continue;
         ra.pos = ra.pos + ra.look * (ra.speed * dt);
         ra.OOBB.Center = ra.pos;
-        if (chrono::system_clock::now() - ra.liveTime > chrono::seconds(3))
+        if (GameClock::now() - ra.liveTime > chrono::seconds(3))
         {
             ra.activeEnable = false;
             continue;
@@ -704,11 +704,11 @@ void GameMgr::UpdateLocked(TickPhases *phases)
                 st.pos = Vector3(Mathf::RandF(rain.min.x, rain.max.x), rain.spawnY, Mathf::RandF(rain.min.z, rain.max.z));
                 st.OOBB.Center = st.pos;
                 st.activeEnable = true;
-                st.liveTime = chrono::system_clock::now();
+                st.liveTime = GameClock::now();
                 break;
             }
         }
-        lastStoneAttackTime_ = chrono::system_clock::now();
+        lastStoneAttackTime_ = GameClock::now();
     }
 
     for (auto &st : stoneAttacks_)
@@ -718,7 +718,7 @@ void GameMgr::UpdateLocked(TickPhases *phases)
         st.pos.y -= st.speed * dt;
         st.OOBB.Center = st.pos;
         // 4초가 지나거나 땅에 닿으면 사라짐
-        if (chrono::system_clock::now() - st.liveTime > chrono::seconds(4) ||
+        if (GameClock::now() - st.liveTime > chrono::seconds(4) ||
             st.pos.y - st.OOBB.Extents.y <= world_->height.HeightAt(st.pos.x, st.pos.z))
         {
             st.activeEnable = false;
@@ -736,19 +736,19 @@ void GameMgr::UpdateLocked(TickPhases *phases)
         }
     }
 
-    if (isSlowed_ && chrono::system_clock::now() - slowEffectEndTime > chrono::seconds(20))
+    if (isSlowed_ && GameClock::now() - slowEffectEndTime > chrono::seconds(20))
         isSlowed_ = false;
 
-    if (npc_[9].state == Dead && chrono::system_clock::now() - npc_[9].time_death > chrono::seconds(4))
+    if (npc_[9].state == Dead && GameClock::now() - npc_[9].time_death > chrono::seconds(4))
     {
         if (isEnding == false)
         {
             isEnding = true;
-            endTime = chrono::system_clock::now();
+            endTime = GameClock::now();
         }
     }
 
-    currentUpdateTime = chrono::system_clock::now();
+    currentUpdateTime = GameClock::now();
     if (phases)
         phases->projectiles += MsSince(mark);
 }
@@ -776,7 +776,7 @@ void GameMgr::TracePlayer(int n_id)
     {
         npc.state = Attacking;
         npc.isAttack = true;
-        npc.time_last_attack = chrono::system_clock::now();
+        npc.time_last_attack = GameClock::now();
         npc.path.clear();
         return;
     }
@@ -792,7 +792,7 @@ void GameMgr::TracePlayer(int n_id)
     }
     else
     {
-        const auto now = chrono::system_clock::now();
+        const auto now = GameClock::now();
         if (now >= npc.nextRepath) // 경로는 0.5초마다 다시 찾는다 (플레이어가 움직이므로)
         {
             if (!nav.FindPath(from, target, objects, npc.path))
@@ -841,7 +841,7 @@ void GameMgr::AttackPlayer(int n_id)
         return;
     }
 
-    if (0 < arr_player[p_id].status.hp && chrono::system_clock::now() - npc_[n_id].time_last_attack >
+    if (0 < arr_player[p_id].status.hp && GameClock::now() - npc_[n_id].time_last_attack >
         chrono::milliseconds(npc_[n_id].coolTime) && npc_[n_id].isAttack)
     {
         if (npc_[n_id].mob == OGRE)
@@ -868,7 +868,7 @@ void GameMgr::AttackPlayer(int n_id)
                     p.speed = 1500; // 초당 (예전 틱당 25)
                     p.look = (arr_player[p_id].CurPos - npc_[n_id].CurPos).normalized();
                     p.activeEnable = true;
-                    p.liveTime = chrono::system_clock::now();
+                    p.liveTime = GameClock::now();
                     break;
                 }
             }
@@ -892,12 +892,12 @@ void GameMgr::AttackPlayer(int n_id)
         npc_[n_id].attackPacketEnable = true;
         npc_[n_id].isAttack = false;
     }
-    if (0 < arr_player[p_id].status.hp && chrono::system_clock::now() - npc_[n_id].time_last_attack >
+    if (0 < arr_player[p_id].status.hp && GameClock::now() - npc_[n_id].time_last_attack >
         chrono::milliseconds(npc_[n_id].coolTime + 200))
     {
         npc_[n_id].attackPacketEnable = false;
     }
-    if (0 < arr_player[p_id].status.hp && chrono::system_clock::now() - npc_[n_id].time_last_attack >
+    if (0 < arr_player[p_id].status.hp && GameClock::now() - npc_[n_id].time_last_attack >
         chrono::milliseconds(2500))
     {
         npc_[n_id].state = Hit;
@@ -915,7 +915,7 @@ void GameMgr::CheckPlayerDead(const int p_id)
     if (arr_player[p_id].status.hp <= 0 && arr_player[p_id].state != Dead)
     {\
         arr_player[p_id].m_slock.lock();
-        arr_player[p_id].timeDead = chrono::system_clock::now();
+        arr_player[p_id].timeDead = GameClock::now();
         arr_player[p_id].state = Dead;
         arr_player[p_id].CurPos = arr_player[p_id].InitPos;
         arr_player[p_id].fallSpeed = 0.f;
@@ -924,7 +924,7 @@ void GameMgr::CheckPlayerDead(const int p_id)
     }
 
 
-    if (arr_player[p_id].state == Dead && chrono::system_clock::now() - arr_player[p_id].timeDead >
+    if (arr_player[p_id].state == Dead && GameClock::now() - arr_player[p_id].timeDead >
         chrono::milliseconds(2000))
     {
         player_status ps;
@@ -993,7 +993,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
     const mapdata::PhysicsConfig &physics = world_->data.physics;
 
     // 지난 입력 이후 흐른 시간 (이동, 중력, 용암 피해). 첫 패킷이나 오래 끊겼다 온 경우는 제한
-    const auto now = chrono::system_clock::now();
+    const auto now = GameClock::now();
     const float dt = (std::min)((std::max)(SecondsBetween(pl.lastMoveTime, now), 0.f), 0.1f);
     pl.lastMoveTime = now;
 
@@ -1058,7 +1058,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
             else if (pl.activeItem == ItemMonsterSlow)
             {
                 isSlowed_ = true;
-                slowEffectEndTime = chrono::system_clock::now();
+                slowEffectEndTime = GameClock::now();
             }
             pl.activeItem = ItemEmpty;
         }
@@ -1091,7 +1091,7 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
         if (!arr_player[p_id].reloadEnable && arr_player[p_id].status.ammo < arr_player[p_id].status.maxAmmo)
         {
             arr_player[p_id].reloadEnable = true;
-            arr_player[p_id].timeReload = chrono::system_clock::now();
+            arr_player[p_id].timeReload = GameClock::now();
         }
     }
 
@@ -1146,10 +1146,10 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
         if (!arr_player[p_id].reloadEnable)
         {
             arr_player[p_id].reloadEnable = true;
-            arr_player[p_id].timeReload = chrono::system_clock::now();
+            arr_player[p_id].timeReload = GameClock::now();
         }
     }
-    if (chrono::system_clock::now() - arr_player[p_id].timeReload > chrono::milliseconds(2200) && arr_player[p_id].
+    if (GameClock::now() - arr_player[p_id].timeReload > chrono::milliseconds(2200) && arr_player[p_id].
         reloadEnable)
     {
         arr_player[p_id].status.ammo = arr_player[p_id].status.maxAmmo;
@@ -1362,13 +1362,13 @@ void GameMgr::FindCollideObject(int p_id)
                     arr_player[p_id].status.hp = Mathf::Min(
                         arr_player[p_id].status.hp + arr_player[p_id].status.killMaxHp, arr_player[p_id].status.maxhp);
                     npc_[object_id].state = Dead;
-                    npc_[object_id].time_death = chrono::system_clock::now();
+                    npc_[object_id].time_death = GameClock::now();
                 }
             }
             else
             {
                 npc_[object_id].state = Dead;
-                npc_[object_id].time_death = chrono::system_clock::now();
+                npc_[object_id].time_death = GameClock::now();
             }
         }
         break;
@@ -1512,13 +1512,13 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
                             arr_player[p_id].status.hp + arr_player[p_id].status.killMaxHp,
                             arr_player[p_id].status.maxhp);
                         npc_[object_id].state = Dead;
-                        npc_[object_id].time_death = chrono::system_clock::now();
+                        npc_[object_id].time_death = GameClock::now();
                     }
                 }
                 else
                 {
                     npc_[object_id].state = Dead;
-                    npc_[object_id].time_death = chrono::system_clock::now();
+                    npc_[object_id].time_death = GameClock::now();
                 }
             }
             break;

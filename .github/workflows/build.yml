@@ -140,6 +140,15 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test ServerReconnectTest.exe -Port 47906 -Title 'Reconnect test' -ServerDir server-debug -ServerArgs '--reconnect-grace 4 --idle-timeout 3' -TestArgs '--grace 4 --idle 3'
 
+      # 정상 종료: 게임 중 서버가 스스로 끝나면(--shutdown-after = Ctrl+C 와 같은 경로) 연결을 FIN 으로 닫고,
+      # 게임 결과를 DB 큐에 넣고 다 처리한 뒤 종료 코드 0 으로 끝나는지 (실제 DB 저장 확인은 DB 테스트의 SQL Server 단계)
+      - name: Server shutdown test (game running)
+        id: shutdown
+        if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerShutdownTest.exe -Port 47907 -Title 'Shutdown test' -ServerDir server-debug -ServerArgs '--shutdown-after 8' -TestArgs '--prefix sd' -ExpectServerExit
+
       # 플레이어 AI: 4명이 알아서 게임을 끝까지 깨는지, 리더 1명 + 엄호 3명으로도 깨는지 (서버 전체의 통합 테스트)
       - name: AI clear test (4 AI players play the whole game)
         id: aiclear
@@ -251,6 +260,8 @@ jobs:
             server-47905.log
             ServerReconnectTest.exe.log
             server-47906.log
+            ServerShutdownTest.exe.log
+            server-47907.log
             crash-test-*.log
             server-47920.log
             AutoPlayTest.exe.log
@@ -298,6 +309,7 @@ jobs:
             'SmokeTest'    = '${{ steps.smoke.outcome }}'
             'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
             'Reconnect'    = '${{ steps.reconnect.outcome }}'
+            'Shutdown'     = '${{ steps.shutdown.outcome }}'
             'LoadTest'     = '${{ steps.load.outcome }}'
             'DbTest'       = '${{ steps.dbtest.outcome }}'
             'AbuseTest'    = '${{ steps.abuse.outcome }}'

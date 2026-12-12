@@ -31,6 +31,11 @@ if(WIN32)
     target_include_directories(ServerReconnectTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ServerReconnectTest PRIVATE ws2_32)
 
+    # 정상 종료: 게임 중 서버가 끝나도 연결을 FIN 으로 닫고 결과를 저장하는지 (--check: 다시 띄운 서버에서 확인)
+    add_executable(ServerShutdownTest Tests/ServerShutdownTest.cpp)
+    target_include_directories(ServerShutdownTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ServerShutdownTest PRIVATE ws2_32)
+
     # 플레이어 AI 4명이 실제 서버에서 게임을 끝까지 깨는지 (--escort: 리더 1명 + 엄호 3명)
     add_executable(AutoPlayTest Tests/AutoPlayTest.cpp)
     target_include_directories(AutoPlayTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

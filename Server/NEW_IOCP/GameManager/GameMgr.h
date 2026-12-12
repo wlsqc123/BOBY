@@ -18,8 +18,8 @@ private:
 
     vector<NPC> npc_;
 
-    chrono::system_clock::time_point lastUpdateDuration_;
-    chrono::system_clock::time_point lastUpdateTime_;
+    GameClock::time_point lastUpdateDuration_;
+    GameClock::time_point lastUpdateTime_;
 
     vector<INTERACTION> interactions_;
     vector<mapdata::Aabb> objectBoxes_; // interactions_[i] 의 충돌 박스 (오브젝트는 움직이지 않음)
@@ -27,11 +27,11 @@ private:
     vector<RangeAttack> rangeAttacks_;
 
     bool isSlowed_ = false;
-    chrono::system_clock::time_point slowEffectEndTime;
+    GameClock::time_point slowEffectEndTime;
     int currentZoneLevel_;
 
     vector<RangeAttack> stoneAttacks_;
-    chrono::system_clock::time_point lastStoneAttackTime_;
+    GameClock::time_point lastStoneAttackTime_;
 
     float updateSeconds_ = 0.f; // 지금 Update 가 처리하는 시간 (지난 Update 이후, 최대 0.1초)
 
@@ -171,7 +171,7 @@ public:
     static float GetPlayerHP(int id);
     XMFLOAT3 GetNPCPosition(int id);
 
-    chrono::system_clock::time_point currentUpdateTime;
-    chrono::system_clock::time_point startTime;
-    chrono::system_clock::time_point endTime;
+    GameClock::time_point currentUpdateTime;
+    GameClock::time_point startTime;
+    GameClock::time_point endTime;
 };

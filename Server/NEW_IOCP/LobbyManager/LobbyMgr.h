@@ -50,8 +50,8 @@ public:
     mutex rm_l;
 
 
-    chrono::system_clock::time_point deltaTime;
-    chrono::system_clock::time_point currentTime;
+    GameClock::time_point deltaTime;
+    GameClock::time_point currentTime;
 
 
     void Initialize();
@@ -82,6 +82,14 @@ public:
     // 플레이어마다 같은 큐(번호 % sendThreads)로 가므로 한 플레이어의 패킷 순서는 유지된다. 0 이면 틱 스레드가 직접 보낸다.
     int sendThreads = 2;
     void StartSenders(); // main 에서 틱 스레드보다 먼저
+
+    // 정상 종료 (Ctrl+C, 콘솔 닫기, --shutdown-after). 어느 스레드에서나 부를 수 있다.
+    //  1) 워커: 새 접속을 막고, 게임 중 / 재접속 대기 플레이어의 결과를 DB 큐에 넣고, 모든 연결을 FIN 으로 닫고 루프를 끝낸다
+    //  2) main: 틱 스레드, 송신 스레드를 멈추고(StopThreads), DB 큐를 다 처리한 뒤 끝난다
+    void RequestShutdown(const char *why);
+    void StopThreads(); // main: 워커가 끝난 뒤
+    bool ShuttingDown() const { return shuttingDown_.load(); }
+    int savedOnShutdown = 0; // 종료하며 저장한 게임 수 (워커가 셈, 로그용)
     void process_packet(int p_id, unsigned char *p_buf);
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
@@ -125,6 +133,10 @@ private:
         std::vector<SendJob> jobs;
     };
     std::unique_ptr<SendQueue[]> sendQueues_;
+    std::atomic<bool> shuttingDown_{false}, stopTicks_{false}, stopSenders_{false};
+    bool workerExit_ = false;     // 워커 스레드만
+    SOCKET listenSocket_ = INVALID_SOCKET;
+    void BeginShutdown();         // 워커 스레드
     std::mutex sendPoolLock_;
     std::vector<EX_OVER *> sendPool_;
     EX_OVER *AcquireSendOver();

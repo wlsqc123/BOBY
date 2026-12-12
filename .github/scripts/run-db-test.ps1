@@ -27,6 +27,14 @@ if ($driver -and $localdb) {
     & $script -Test ServerDbTest.exe -Port 47912 -Title 'DB test (SQL Server, after restart)' -ServerDir server `
         -ServerArgs $dbArgs -TestArgs '--prefix sql --expect-existing'
     if ($LASTEXITCODE -ne 0) { $failed++ }
+    # 정상 종료: 게임 중에 서버가 스스로 끝나도(--shutdown-after, Ctrl+C 와 같은 경로) 그 게임이 DB 에 저장되는지.
+    # 서버를 다시 띄워서 같은 이름의 게임 수가 1 늘었는지 본다
+    & $script -Test ServerShutdownTest.exe -Port 47913 -Title 'Shutdown test (SQL Server, game running)' -ServerDir server `
+        -ServerArgs "$dbArgs --shutdown-after 10" -TestArgs '--prefix sdsql --state shutdown-sql.txt' -ExpectServerExit
+    if ($LASTEXITCODE -ne 0) { $failed++ }
+    & $script -Test ServerShutdownTest.exe -Port 47914 -Title 'Shutdown test (SQL Server, after restart)' -ServerDir server `
+        -ServerArgs $dbArgs -TestArgs '--prefix sdsql --state shutdown-sql.txt --check'
+    if ($LASTEXITCODE -ne 0) { $failed++ }
     # 뒤의 부하 / 스트레스 테스트와 CPU 를 나눠 쓰지 않게 LocalDB 를 내린다
     & sqllocaldb stop MSSQLLocalDB -k 2>&1 | Out-Null
 }

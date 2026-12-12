@@ -144,8 +144,9 @@ void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db
 void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 {
     LOG_INFO("IOCP worker thread running");
+    listenSocket_ = l_socket;
 
-    while (true)
+    while (!workerExit_)
     {
         DWORD num_bytes = 0;
         ULONG_PTR ikey = 0;
@@ -477,7 +478,7 @@ void LobbyMgr::handle_reconnect(int p_id, unsigned long long token)
         pl.reloadEnable = old.reloadEnable;
         pl.timeDead = old.timeDead;
         pl.timeReload = old.timeReload;
-        pl.lastMoveTime = chrono::system_clock::now(); // 끊겨 있던 시간만큼 중력 / 용암이 한 번에 적용되지 않게
+        pl.lastMoveTime = GameClock::now(); // 끊겨 있던 시간만큼 중력 / 용암이 한 번에 적용되지 않게
         pl.fallSpeed = 0.f;
         pl.lavaDamage = old.lavaDamage;
         pl.shotBudget = old.shotBudget;
@@ -591,6 +592,65 @@ void LobbyMgr::StartSenders()
         senders_.emplace_back([this, i] { SendLoop(i); });
 }
 
+void LobbyMgr::RequestShutdown(const char *why)
+{
+    if (shuttingDown_.exchange(true))
+        return;
+    LOG_INFO("[shutdown] requested (%s): saving games and closing connections", why);
+    run_on_worker([this] { BeginShutdown(); });
+}
+
+void LobbyMgr::BeginShutdown()
+{
+    // 워커 스레드. 접속 상태는 여기서만 고치므로 다른 스레드와 겹치지 않는다.
+    if (listenSocket_ != INVALID_SOCKET)
+    {
+        closesocket(listenSocket_); // 새 접속을 받지 않는다 (걸어 둔 AcceptEx 는 실패로 끝남)
+        listenSocket_ = INVALID_SOCKET;
+    }
+    int closed = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        Player &pl = arr_player[i];
+        PL_STATE st;
+        {
+            lock_guard<mutex> gl{pl.m_slock};
+            st = pl.m_state;
+            if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
+                ::shutdown(pl.m_socket, SD_SEND); // 클라이언트에게 FIN (정상 종료로 보이게)
+        }
+        if (st == PLST_AWAY)
+        {
+            // 재접속을 기다리던 자리: 지금 나간 것으로 처리 (결과 저장)
+            pl.awayUntil = GameClock::time_point{};
+            expire_away(i);
+            ++savedOnShutdown;
+        }
+        else if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
+        {
+            savedOnShutdown += st == PLST_INGAME ? 1 : 0;
+            disconnect(i, false); // 게임 중이면 leave_room 이 결과를 DB 큐에 넣는다
+            ++closed;
+        }
+    }
+    LOG_INFO("[shutdown] closed %d connections, %d games queued for saving", closed, savedOnShutdown);
+    workerExit_ = true; // 이 통지를 마치면 워커 루프가 끝난다
+}
+
+void LobbyMgr::StopThreads()
+{
+    stopTicks_ = true;
+    stopSenders_ = true;
+    for (int i = 0; i < sendThreads; ++i)
+    {
+        std::lock_guard<std::mutex> lg(sendQueues_[i].m);
+        sendQueues_[i].cv.notify_all();
+    }
+    for (auto &t : senders_)
+        if (t.joinable())
+            t.join();
+}
+
 void LobbyMgr::SendLoop(int index)
 {
     SendQueue &q = sendQueues_[index];
@@ -599,7 +659,9 @@ void LobbyMgr::SendLoop(int index)
     {
         {
             std::unique_lock<std::mutex> lk(q.m);
-            q.cv.wait(lk, [&q] { return !q.jobs.empty(); });
+            q.cv.wait(lk, [this, &q] { return !q.jobs.empty() || stopSenders_.load(); });
+            if (q.jobs.empty() && stopSenders_.load())
+                return;
             batch.swap(q.jobs);
         }
         const auto start = chrono::steady_clock::now();
@@ -1014,7 +1076,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
     constexpr auto kTick = chrono::microseconds(1000000 / 60);
     auto next = chrono::steady_clock::now();
     std::vector<std::vector<SendJob>> to_send(static_cast<size_t>((std::max)(1, sendThreads)));
-    while (true)
+    while (!stopTicks_.load())
     {
         const auto tick_start = chrono::steady_clock::now();
         int running = 0;
