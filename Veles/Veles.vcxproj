@@ -152,7 +152,13 @@
     <Text Include="ReadMe.txt" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\Server\NEW_IOCP\Protocol.h" />
+    <ClInclude Include="..\Common\Protocol.h" />
+    <ClInclude Include="SharedMap.h" />
+    <ClInclude Include="..\Common\Map\Json.h" />
+    <ClInclude Include="..\Common\Map\MapData.h" />
+    <ClInclude Include="..\Common\Map\HeightField.h" />
+    <ClInclude Include="..\Common\Map\Physics.h" />
+    <ClInclude Include="..\Common\Map\World.h" />
     <ClInclude Include="Camera.h" />
     <ClInclude Include="D3D12Math.h" />
     <ClInclude Include="DDSTextureLoader12.h" />

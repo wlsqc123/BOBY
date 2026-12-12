@@ -1,6 +1,9 @@
 #pragma once
 #include "../GameManager/GameMgr.h"
-#include <sqlext.h>
+#include "../DB/DBWorker.h"
+#include <condition_variable>
+#include <thread>
+#include <unordered_map>
 
 #define SERVERIP	"127.0.0.1"
 #define SERVERPORT	9000
@@ -27,27 +30,12 @@ private:
 
     vector<int> g_list;
 
-    //DB
-private:
-    char user_id[MAX_NUM_NAME];
-    char db_buf[100];
-    int user_time;
-
-    // Connect to DB
-    SQLHENV henv;
-    SQLHDBC hdbc;
-    SQLHSTMT hstmt = nullptr;
-    SQLRETURN retcode;
-
-    SQLWCHAR szUser_Name[MAX_NUM_NAME];
-    SQLINTEGER dUser_time, dUser_level;
-
-    SQLLEN cbID = 0;
-
-    SQLCHAR *OutConnStr = static_cast<SQLCHAR *>(malloc(255));
-    SQLSMALLINT *OutConnStrLen = static_cast<SQLSMALLINT *>(malloc(255));
-
 public:
+    // DB: 전용 스레드 하나가 처리하고 결과는 IOCP 큐(OP_DB)로 워커 스레드에 돌려준다 (DB/DBWorker.h)
+    db::DBWorker db;
+    void StartDB(std::unique_ptr<db::IDatabase> database, HANDLE iocp);
+    HANDLE iocp_ = nullptr; // StartDB 에서 받는다 (워커 스레드에 일을 넘길 때 씀)
+
     LobbyMgr();
     ~LobbyMgr();
 
@@ -58,7 +46,6 @@ public:
     SOCKADDR_IN clientaddr;
 
     cs_ingame_packet CSpacket;
-    sc_ingame_packet SCpacket;
 
     mutex rm_l;
 
@@ -75,18 +62,73 @@ public:
     void g_worker(HANDLE h_iocp, SOCKET l_socket);
 
     void do_recv(int key);
-    void do_send(int p_id, void *p);
+    // expected_serial: 그 접속이 아직 같을 때만 보낸다 (송신 큐에 있는 동안 슬롯이 새 접속자에게 넘어갈 수 있어서)
+    static constexpr unsigned int kAnySerial = 0xffffffffu;
+    // len: 보낼 바이트 수 (-1 이면 패킷 헤더의 size). 여러 패킷을 붙인 버퍼도 보낼 수 있다
+    void do_send(int p_id, void *p, unsigned int expected_serial = kAnySerial, int len = -1);
+
+    // 송신 최적화 (--legacy-send 로 모두 끔, CI 에서 같은 커밋으로 비교)
+    //  - 틱마다 플레이어별로 패킷을 붙여 WSASend 한 번 (GameMgr::mergePackets)
+    //  - 송신 버퍼(EX_OVER, 4 KB) 를 new/delete 대신 풀에서 재사용
+    //  - FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: 바로 끝난 송신은 IOCP 완료 통지를 만들지 않는다
+    //    (대부분의 WSASend 는 바로 끝나므로 워커 스레드가 처리할 통지가 크게 준다)
+    bool sendPool = true;
+    bool skipCompletionOnSuccess = true;
+
+    // 송신 스레드: 틱 스레드가 만든 게임 패킷을 큐로 넘겨받아 WSASend 를 대신 부른다.
+    // 계측(서버 틱 구간별 시간)에서 WSASend 가 틱의 70% 이상이라, 이걸 틱 밖으로 빼서 틱은 게임 로직만 하게 한다.
+    // 플레이어마다 같은 큐(번호 % sendThreads)로 가므로 한 플레이어의 패킷 순서는 유지된다. 0 이면 틱 스레드가 직접 보낸다.
+    int sendThreads = 2;
+    void StartSenders(); // main 에서 틱 스레드보다 먼저
     void process_packet(int p_id, unsigned char *p_buf);
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
     sc_lobby_packet get_packet(int r_id);
+    void broadcast_lobby(int r_id);                  // 방의 로비 상태를 방 안 모두에게 보낸다
+    void leave_room(int p_id, PL_STATE previous);    // 접속이 끊긴 플레이어를 로비 / 게임에서 뺀다
+    void on_player_loaded(int p_id, unsigned int serial, bool ok, const db::PlayerRecord &record); // 워커 스레드
 
-    void Update();
+    void Update(int thread_index = 0, int thread_count = 1); // 틱 스레드 하나 (방을 thread_count 개로 나눠 맡음)
 
-    array<GameMgr, 100> arr_game;
+    std::unique_ptr<GameMgr[]> arr_game; // MAX_ROOM 개 (AllocateRooms)
+    void AllocateRooms(); // SetCapacity 뒤, 스레드를 만들기 전에
+    bool quietDisconnects = false; // 부하 테스트: 접속 종료마다 한 줄씩 찍지 않는다 (--quiet)
+
+    // 남용 방지 (main 에서 스레드를 만들기 전에 설정, 0 이면 끔)
+    int maxPacketsPerSec = 240; // 접속 하나의 초당 패킷 (토큰 버킷, 1초치까지 몰아 보낼 수 있음). 정상 클라이언트는 60 정도
+    int loginTimeoutSec = 10;   // 접속 후 로그인(첫 로비 패킷)까지
+    int maxConnPerIp = 32;      // IP 하나의 동시 접속
+    void check_login_timeouts(); // 0번 틱 스레드가 1초마다
+    // 아무 스레드에서나: 워커 스레드에게 이 접속을 끊으라고 맡긴다 (IOCP 큐로). 그사이 슬롯이 새 접속자에게
+    // 넘어갔으면(serial 이 다르면) 아무것도 하지 않는다.
+    void request_disconnect(int p_id, unsigned int serial, const char *reason);
+    void run_on_worker(std::function<void()> fn);
+
+private:
+    struct SendJob
+    {
+        int playerId;
+        unsigned int serial;
+        std::vector<unsigned char> bytes;
+        std::chrono::steady_clock::time_point queuedAt;
+    };
+    struct SendQueue
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<SendJob> jobs;
+    };
+    std::unique_ptr<SendQueue[]> sendQueues_;
+    std::mutex sendPoolLock_;
+    std::vector<EX_OVER *> sendPool_;
+    EX_OVER *AcquireSendOver();
+    void ReleaseSendOver(EX_OVER *over);
+    std::vector<std::thread> senders_;
+    void SendLoop(int index);
+
+    std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
 
 public:
-    void DB_connect();
-    void DB_update(char name[MAX_NUM_NAME], int time);
-    int DB_get_time(char name[MAX_NUM_NAME]);
+
+public:
 };

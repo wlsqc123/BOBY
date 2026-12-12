@@ -4,6 +4,7 @@
 
 #include "stdafx.h"
 #include "SceneGame.h"
+#include "SharedMap.h"
 #include <random>
 SceneGame::SceneGame() : Scene()
 {
@@ -46,7 +47,12 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "Shader Compile" << endl;
 
 	gsSkyBox = new CSkyBox(pd3dDevice, pd3dCommandList, gsRootSignature);	
-	gsTerrain = new CHeightMapTerrain(pd3dDevice, pd3dCommandList, gsRootSignature, _T("Image/map1-4.raw"), 513, 513, 513, 513, Vector3(10.0f, 25.0f, 10.0f));
+	// 지형: 서버와 같은 맵 파일의 높이맵 (Common/Map/boby_map.json -> map1.raw)
+	const mapdata::MapData &mapDef = GetSharedMap().data;
+	const std::wstring terrainPath(mapDef.heightMap.resolvedPath.begin(), mapDef.heightMap.resolvedPath.end());
+	const int mapSize = mapDef.heightMap.size;
+	gsTerrain = new CHeightMapTerrain(pd3dDevice, pd3dCommandList, gsRootSignature, terrainPath.c_str(), mapSize, mapSize, mapSize, mapSize,
+		Vector3(mapDef.heightMap.scale.x, mapDef.heightMap.scale.y, mapDef.heightMap.scale.z));
 
 	gsShotgunPlayer = new CShotgunPlayer(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, 1, skinShader, uiShader);
 	gsRiflePlayer = new CRiflePlayer(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, 1, skinShader, uiShader);
@@ -59,12 +65,16 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	gsLavaInfo->gGridSpatialStep = gsLavaMgr->SpatialStep();
 	gsLavaInfo->gTextureAnimation = Matrix4x4(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
 
-	CTerrainLava* lavaObject = new CTerrainLava(pd3dDevice, pd3dCommandList, gsRootSignature, 1500, 1500, gsLavaMgr->RowCount(), gsLavaMgr->ColumnCount(), lavaShader);
-	lavaObject->SetPosition(Vector3(665.265, 1260, 3328.36));
-	gsLavaObject.push_back(lavaObject);
+	// 용암 표면: 위치와 크기는 맵 파일 (lava[].visualCenter / visualSize / surfaceY)
+	for (const auto& lava : mapDef.lava)
+	{
+		CTerrainLava* lavaObject = new CTerrainLava(pd3dDevice, pd3dCommandList, gsRootSignature, lava.visualSize.x, lava.visualSize.z, gsLavaMgr->RowCount(), gsLavaMgr->ColumnCount(), lavaShader);
+		lavaObject->SetPosition(Vector3(lava.visualCenter.x, lava.surfaceY, lava.visualCenter.z));
+		gsLavaObject.push_back(lavaObject);
+	}
 
-	gsOtherPlayer.reserve(MAX_PLAYER - 1);
-	gsMonster.reserve(MAX_OBJECT);
+	gsOtherPlayer.reserve(MAX_NUM_PLAYER - 1);
+	gsMonster.reserve(MAX_NUM_OBJECT);
 	
 	Assimp::Importer importer;
 	std::string error;
@@ -74,7 +84,7 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "add Player" << endl;
 	scene = importer.ReadFile("Models/soldier.fbx", aiProcess_CalcTangentSpace | aiProcess_Triangulate | aiProcess_ConvertToLeftHanded);
 	if (!scene) { error = (importer.GetErrorString()); }
-	for (int i = 0; i < MAX_PLAYER - 1; i++)
+	for (int i = 0; i < MAX_NUM_PLAYER - 1; i++)
 	{
 		CTestPlayerModel* player = new CTestPlayerModel(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, scene, skinShader);
 		gsOtherPlayer.push_back(player);
@@ -83,7 +93,7 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "add Monster 0%" << endl;
 	scene = importer.ReadFile("Models/magma.fbx", aiProcess_CalcTangentSpace | aiProcess_Triangulate | aiProcess_OptimizeMeshes);
 	if (!scene) { error = (importer.GetErrorString()); }
-	for (int i = 0; i < MAGMAMONSTER_NUM; i++)
+	for (int i = 0; i < NUM_MAGMA_MONSTERS; i++)
 	{
 		CMovableHierarchyObject* monsterObj = new CMagmaMonster(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, scene, skinShader);
 		monsterObj->SetObjectID(i);
@@ -94,10 +104,10 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "add Monster 20%" << endl;
 	scene = importer.ReadFile("Models/fireGolem_maya.fbx", aiProcess_CalcTangentSpace | aiProcess_Triangulate | aiProcess_ConvertToLeftHanded| aiProcess_OptimizeMeshes);
 	if (!scene) { error = (importer.GetErrorString()); }
-	for (int i = 0; i < GOLEMMONSTER_NUM; i++)
+	for (int i = 0; i < NUM_GOLEM_MONSTER; i++)
 	{
 		CMovableHierarchyObject* monsterObj = new CGolemModel(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, scene, skinShader);
-		monsterObj->SetObjectID(i + MAGMAMONSTER_NUM);
+		monsterObj->SetObjectID(i + NUM_MAGMA_MONSTERS);
 		monsterObj->SetName("Golem " + to_string(i));
 		gsMonster.push_back(monsterObj);
 	}
@@ -105,10 +115,10 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "add Monster 40%" << endl;
 	scene = importer.ReadFile("Models/golem.fbx", aiProcess_CalcTangentSpace | aiProcess_Triangulate | aiProcess_FixInfacingNormals | aiProcess_FlipWindingOrder);
 	if (!scene) { error = (importer.GetErrorString()); }
-	for (int i = 0; i < ORGEMONSTER_NUM; i++)
+	for (int i = 0; i < NUM_ORGE_MONSTER; i++)
 	{
 		CMovableHierarchyObject* monsterObj = new COGREMonster(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, scene, skinShader);
-		monsterObj->SetObjectID(i + MAGMAMONSTER_NUM + GOLEMMONSTER_NUM);
+		monsterObj->SetObjectID(i + NUM_MAGMA_MONSTERS + NUM_GOLEM_MONSTER);
 		monsterObj->SetName("Ogre " + to_string(i));
 		gsMonster.push_back(monsterObj);
 	}
@@ -116,7 +126,7 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 	cout << "add Monster 70%" << endl;
 	scene = importer.ReadFile("Models/Chest.fbx", aiProcess_CalcTangentSpace | aiProcess_Triangulate | aiProcess_ConvertToLeftHanded | aiProcess_OptimizeMeshes);
 	if (!scene) { error = (importer.GetErrorString()); }
-	for (int i = 0; i < CHESTOBJECT_NUM; i++)
+	for (int i = 0; i < NUM_CHEST_OBJECT; i++)
 	{
 		ChestObject* chestObj = new ChestObject(pd3dDevice, pd3dCommandList, gsRootSignature, snd, gsTerrain, scene , skinShader);
 		chestObj->SetObjectID(i);
@@ -247,27 +257,19 @@ void SceneGame::Init(ID3D12Device *pd3dDevice, ID3D12GraphicsCommandList *pd3dCo
 		gsEffectRangeAttack.push_back(ra);
 	}
 
-	ZONE zone;
-	//시작방
-	zone.monsterID = { 3,4,10,11 };
-	gsZone.push_back(zone);
-	//중앙방
-	zone.monsterID = { 0,1,5,6,7,12,13,14 };
-	gsZone.push_back(zone);
-	zone.monsterID = { 2, 15 ,16 };
-	gsZone.push_back(zone);
-	//안개방?
-	zone.monsterID = { 8 };
-	gsZone.push_back(zone);
-	//보스방
-	zone.monsterID = { 9 };
-	gsZone.push_back(zone);
+	// 구역별 몬스터: 서버와 같은 맵 파일 (monsters[].zone 에서 만든 목록)
+	for (const auto& zoneDef : mapDef.zones)
+	{
+		ZONE zone;
+		zone.monsterID = zoneDef.monsters;
+		gsZone.push_back(zone);
+	}
 
 
 	BuildLightsAndMaterials();
 	gsLights->CreateShaderVariables(pd3dDevice, pd3dCommandList);
 
-	for (int i = 0; i < MAX_PLAYER - 1; ++i)
+	for (int i = 0; i < MAX_NUM_PLAYER - 1; ++i)
 		gsLights->setLightAlive(i + 2, true);
 
 	startTime = currentTime = deltaTime = std::chrono::system_clock::now();
@@ -774,13 +776,13 @@ void SceneGame::ShootingBullet()
 			packet_type = CS_SHOOT_PACKET;
 			switch (gsWeaponType)
 			{
-			case WEAPON_RIFLE:
+			case WeaponRifle:
 				snd->PlayShoot(RIFLE_SOUND, 0.15);
 				break;
-			case WEAPON_SNIPER:
+			case WeaponSniper:
 				snd->PlayShoot(SNIPER_SOUND, 0.15);
 				break;
-			case WEAPON_SHOTGUN:
+			case WeaponShotgun:
 				snd->PlayShoot(SHOTGUN_SOUND, 0.15);
 				break;
 			default:
@@ -818,7 +820,7 @@ Item* SceneGame::PickObjectItem()
 	float			fHitDistance = 75.0f, fNearestHitDistance = 150.0f;
 	Item* pNearestObject = NULL;
 
-	for (UINT i = 0; i < CHESTOBJECT_NUM; ++i)
+	for (UINT i = 0; i < NUM_CHEST_OBJECT; ++i)
 	{
 		for (UINT j = 0; j < gsInteractObjects[i]->GetItem().size(); ++j)
 		{
@@ -845,19 +847,19 @@ void SceneGame::InitWeapon(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* 
 {
 	switch (type)
 	{
-	case WEAPON_RIFLE:
+	case WeaponRifle:
 		gsPlayer = gsRiflePlayer;
 		gsCamera = gsPlayer->GetCamera();
 		delete(gsSniperPlayer);
 		delete(gsShotgunPlayer);
 		break;
-	case WEAPON_SNIPER:
+	case WeaponSniper:
 		gsPlayer = gsSniperPlayer;
 		gsCamera = gsPlayer->GetCamera();
 		delete(gsRiflePlayer);
 		delete(gsShotgunPlayer);
 		break;
-	case WEAPON_SHOTGUN:
+	case WeaponShotgun:
 		gsPlayer = gsShotgunPlayer;
 		gsCamera = gsPlayer->GetCamera();
 		delete(gsSniperPlayer);
@@ -1030,7 +1032,7 @@ void SceneGame::OnProcessingMouseMessage(HWND hWnd, UINT nMessageID, WPARAM wPar
 		::GetCursorPos(&oldCursorPos);
 		break;
 	case WM_RBUTTONDOWN:
-		if (gsWeaponType == WEAPON_SNIPER)
+		if (gsWeaponType == WeaponSniper)
 		{
 			gsPlayer->CameraZoomInOut();
 			gsEffects.at(11)->SetIsAlive(!gsEffects.at(11)->GetIsAlive());
@@ -1240,19 +1242,20 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 	
 	snd->Update();
 
-	servermgr->CSpacket_ingame.look = gsPlayer->GetLook();
+	servermgr->CSpacket_ingame.lookDirection = gsPlayer->GetLook();
 	servermgr->CSpacket_ingame.cameraLook = gsCamera->GetLookVector();
 	servermgr->CSpacket_ingame.input = gsKeyInput;
 	servermgr->CSpacket_ingame.item = gsItemPacket;
-	servermgr->CSpacket_ingame.id = servermgr->myID;
+	servermgr->CSpacket_ingame.playerId = servermgr->myID;
 	gsItemPacket.doSend = false;
 	packet_type = CS_INGAME_PACKET;
 	//서버 패킷기반 업데이트
-	if (servermgr->id_init == false) {
+	// 내 번호는 SC_GAME_START 로 온다 (LOBBY_TO_GAME 직후). 받기 전에는 다른 플레이어 번호를 정하지 않는다.
+	if (servermgr->id_init == false && servermgr->game.Started()) {
 		playerID = servermgr->myID;
-		servermgr->CSpacket_ingame.id = servermgr->myID;
+		servermgr->CSpacket_ingame.playerId = servermgr->myID;
 
-		for (UINT i = 0, x = 0; i < MAX_PLAYER; i++)
+		for (UINT i = 0, x = 0; i < MAX_NUM_PLAYER; i++)
 		{
 			if (i == playerID) continue;
 
@@ -1263,44 +1266,39 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 		servermgr->id_init = true;
 	}
 
-	//서버 패킷기반 업데이트
-	switch (servermgr->SCpacket_ingame.type)
+	//서버 패킷기반 업데이트: 서버가 보낸 시작 상태 + 스냅샷 + 이벤트를 합친 전체 상태(gameState)를 읽는다
+	if (servermgr->game.Ended())
 	{
-	case SC_SET_ID_PACKET:
-	{
-		break;
-	}
-	case SC_GAME_TO_ENDING_PACKET:
 		sceneChangeFlag = true;
-		break;
-	default:
+	}
+	else if (servermgr->game.HasSnapshot())
 	{
-		gsPlayer->SetPosition(servermgr->SCpacket_ingame.player[servermgr->myID].pos);
-		gsPlayer->SetHp(servermgr->SCpacket_ingame.player[servermgr->myID].ps.hp, servermgr->SCpacket_ingame.player[servermgr->myID].ps.maxHp);
-		gsPlayer->SetBullet(servermgr->SCpacket_ingame.player[servermgr->myID].ammo);
-		gsPlayer->SetAttackSpeed(servermgr->SCpacket_ingame.player[servermgr->myID].ps.attackSpeed);
-		gsZoneNum = servermgr->SCpacket_ingame.player[servermgr->myID].zoneNum;
+		gsPlayer->SetPosition(servermgr->gameState.players[servermgr->myID].position);
+		gsPlayer->SetHp(servermgr->gameState.players[servermgr->myID].status.healthPoints, servermgr->gameState.players[servermgr->myID].status.maxHealthPoints);
+		gsPlayer->SetBullet(servermgr->gameState.players[servermgr->myID].ammoCount);
+		gsPlayer->SetAttackSpeed(servermgr->gameState.players[servermgr->myID].status.attackSpeed);
+		gsZoneNum = servermgr->gameState.players[servermgr->myID].zoneNumber;
 
 		gsPlayer->Update(timer);
 
-		if (servermgr->SCpacket_ingame.player[servermgr->myID].currentItem != ITEM_EMPTY)
+		if (servermgr->gameState.players[servermgr->myID].currentItem != ItemEmpty)
 		{
-			gsPlayer->SetItem(servermgr->SCpacket_ingame.player[servermgr->myID].currentItem);
+			gsPlayer->SetItem(servermgr->gameState.players[servermgr->myID].currentItem);
 		}
 
-		if (servermgr->SCpacket_ingame.player[servermgr->myID].reloadEnable)
+		if (servermgr->gameState.players[servermgr->myID].isReloading)
 		{
 			ReloadAmmo();
 			
 			switch (gsWeaponType)
 			{
-			case WEAPON_RIFLE:
+			case WeaponRifle:
 				snd->PlayReload(RIFLE_RELOAD_SOUND, 0.3);
 				break;
-			case WEAPON_SNIPER:
+			case WeaponSniper:
 				snd->PlayReload(RIFLE_RELOAD_SOUND, 0.5);
 				break;
-			case WEAPON_SHOTGUN:
+			case WeaponShotgun:
 				snd->PlayReload(SHOTGUN_RELOAD_SOUND, 0.3);
 				break;
 			default:
@@ -1311,12 +1309,12 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 
 		for (auto& i : gsOtherPlayer)
 		{
-			Vector3 pos = servermgr->SCpacket_ingame.player[i->Player_ID].pos;
-			Vector3 look = servermgr->SCpacket_ingame.player[i->Player_ID].look;
-			Vector3 cameraLook = servermgr->SCpacket_ingame.player[i->Player_ID].cameraLook;
+			Vector3 pos = servermgr->gameState.players[i->Player_ID].position;
+			Vector3 look = servermgr->gameState.players[i->Player_ID].lookDirection;
+			Vector3 cameraLook = servermgr->gameState.players[i->Player_ID].cameraLook;
 
 			i->SetServerData(pos, look, cameraLook);
-			i->GetFbxObject()->AnimationChange(servermgr->SCpacket_ingame.player[i->Player_ID].state);
+			i->GetFbxObject()->AnimationChange(servermgr->gameState.players[i->Player_ID].state);
 			i->Update(timeElapsed, gsCamera);
 		}
 
@@ -1324,57 +1322,57 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 		{
 			auto it = find(gsZone.at(gsZoneNum).monsterID.begin(), gsZone.at(gsZoneNum).monsterID.end(), i);
 			if (it == gsZone.at(gsZoneNum).monsterID.end()) continue;
-			Vector3 pos = servermgr->SCpacket_ingame.npc[i].pos;
-			Vector3 look = servermgr->SCpacket_ingame.npc[i].look;
-			UINT hp = servermgr->SCpacket_ingame.npc[i].hp;
+			Vector3 pos = servermgr->gameState.npcs[i].position;
+			Vector3 look = servermgr->gameState.npcs[i].lookDirection;
+			UINT hp = servermgr->gameState.npcs[i].healthPoints;
 		
 
 			gsMonster[i]->SetServerData(pos, look, look);
-			gsMonster[i]->GetFbxObject()->AnimationChange(servermgr->SCpacket_ingame.npc[i].state);
+			gsMonster[i]->GetFbxObject()->AnimationChange(servermgr->gameState.npcs[i].state);
 			gsMonster[i]->SetHp(hp);
-			if(servermgr->SCpacket_ingame.npc[i].attackEnable)
+			if(servermgr->gameState.npcs[i].isAttack)
 				gsMonster[i]->Attack();
 			gsMonster[i]->Update(timeElapsed, gsCamera);
 		}
 
 		for (UINT i = 0; i < gsInteractObjects.size(); ++i)
 		{
-			Vector3 pos = servermgr->SCpacket_ingame.interaction[i].pos;
-			Vector3 look = servermgr->SCpacket_ingame.interaction[i].look;
+			Vector3 pos = servermgr->gameState.interactions[i].position;
+			Vector3 look = servermgr->gameState.interactions[i].lookDirection;
 		
 			gsInteractObjects[i]->SetServerData(pos, look, look);
 			for (int j = 0; j < 4; ++j)
 			{
-				gsInteractObjects[i]->SetItem(j, servermgr->SCpacket_ingame.interaction[i].item[j].itemType);
-				gsInteractObjects[i]->SetItemAlive(j, servermgr->SCpacket_ingame.interaction[i].item[j].isAlive);
+				gsInteractObjects[i]->SetItem(j, servermgr->gameState.interactions[i].items[j].itemType);
+				gsInteractObjects[i]->SetItemAlive(j, servermgr->gameState.interactions[i].items[j].isAlive);
 			}
-			if (servermgr->SCpacket_ingame.interaction[i].interactEnable)
+			if (servermgr->gameState.interactions[i].isInteracting)
 				gsInteractObjects[i]->Interact();
 			gsInteractObjects[i]->Update(timeElapsed, gsCamera);
 		}
 
 		for (int i = 0; i < gsStones.size(); ++i)
 		{
-			gsStones.at(i)->SetIsAlive(servermgr->SCpacket_ingame.stone[i].activeEnable);
-			gsStones.at(i)->Move(servermgr->SCpacket_ingame.stone[i].pos);
+			gsStones.at(i)->SetIsAlive(servermgr->gameState.stones[i].isActive);
+			gsStones.at(i)->Move(servermgr->gameState.stones[i].position);
 		}
 
 		for (int i = 0; i < gsEffectRangeAttack.size(); ++i)
 		{
-			gsEffectRangeAttack.at(i)->SetIsAlive(servermgr->SCpacket_ingame.attack[i].activeEnable);
-			gsEffectRangeAttack.at(i)->SetPosition(servermgr->SCpacket_ingame.attack[i].pos);
+			gsEffectRangeAttack.at(i)->SetIsAlive(servermgr->gameState.attacks[i].isActive);
+			gsEffectRangeAttack.at(i)->SetPosition(servermgr->gameState.attacks[i].position);
 		}
 		for (int j = 0; j < 5; ++j)
 		{
-			if (servermgr->SCpacket_ingame.player[servermgr->myID].bullet[j].in_use)
+			if (servermgr->gameState.players[servermgr->myID].bullet[j].isInUse)
 			{
-				Vector3 colPos = servermgr->SCpacket_ingame.player[servermgr->myID].bullet[j].pos;
+				Vector3 colPos = servermgr->gameState.players[servermgr->myID].bullet[j].position;
 				Matrix4x4 colWorld = Matrix4x4::identity;
 				colWorld._41 = colPos.x;
 				colWorld._42 = colPos.y;
 				colWorld._43 = colPos.z;
-				obj_type colType = servermgr->SCpacket_ingame.player[servermgr->myID].bullet[j].type;
-				if (colType == type_static)
+				ObjectType colType = servermgr->gameState.players[servermgr->myID].bullet[j].type;
+				if (colType == StaticType)
 				{
 					for (int i = 1; i < 6; ++i)
 					{
@@ -1410,10 +1408,10 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 			}
 		}
 		servermgr->CSpacket_ingame.type = packet_type;
-		servermgr->CSpacket_ingame.id = servermgr->myID;
+		servermgr->CSpacket_ingame.playerId = servermgr->myID;
 
-		break;
-	}
+		// 맞은 곳(bullet[])과 얻은 아이템(currentItem)은 한 번만 오는 이벤트: 처리했으니 지운다
+		servermgr->game.ClearOneShotEvents();
 	}
 	
 	for (auto a : gsEffects) a->Update(timeElapsed, gsCamera);
@@ -1430,7 +1428,7 @@ void SceneGame::Update(float timeElapsed, ServerMgr* servermgr)
 
 		gsLights->setLightPosition(1, gsCamera->GetPosition()+ gsCamera->GetLookVector()*70); //플레이어 스포트라이트
 		gsLights->setLightDirection(1, gsCamera->GetLookVector());
-		for (int i = 0; i < MAX_PLAYER - 1; i++) // 다른플레이어 스포트라이트
+		for (int i = 0; i < MAX_NUM_PLAYER - 1; i++) // 다른플레이어 스포트라이트
 		{
 			gsLights->setLightPosition(i + 2, gsOtherPlayer[i]->GetPosition() + gsOtherPlayer[i]->GetLookVector() * 70);
 			gsLights->setLightDirection(i + 2, gsOtherPlayer[i]->GetLookVector());

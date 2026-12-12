@@ -1,0 +1,125 @@
+{
+  "name": "BOBY dungeon",
+  "note": "Shared by the server (collision, spawns, doors, zones) and the clients (Veles walls/lava/zones, TestClient2D). Coordinates are world units; x grows east, z grows north, y is up.",
+
+  "heightMap": { "file": "map1.raw", "size": 513, "scale": [10, 25, 10] },
+
+  "physics": {
+    "playerHeightOffset": 100,
+    "playerHalfExtents": [30, 30, 30],
+    "npcHeightOffset": 80,
+    "gravity": 2000,
+    "maxFallSpeed": 1500
+  },
+
+  "wallTiles": { "size": 250, "thickness": 25, "baseY": 1000, "layers": 3 },
+
+  "walls": [
+    { "name": "south outer wall", "axis": "x", "line": 100,  "start": 200, "count": 20 },
+    { "name": "west outer wall",  "axis": "z", "line": 100,  "start": 200, "count": 20 },
+    { "name": "north outer wall", "axis": "x", "line": 5045, "start": 200, "count": 20 },
+    { "name": "east outer wall",  "axis": "z", "line": 5045, "start": 200, "count": 20 },
+    {
+      "name": "magma room east wall", "axis": "z", "line": 1170, "start": 200, "count": 20, "yOffset": 55,
+      "openings": [ { "tile": 1, "layers": 1 }, { "tile": 5, "layers": 1 }, { "tile": 18, "layers": 1 } ]
+    },
+    {
+      "name": "center room south wall (exit)", "axis": "x", "line": 1815, "start": 200, "count": 20, "yOffset": -50,
+      "openings": [ { "tile": 1, "layers": 2 }, { "tile": 2, "layers": 2 }, { "tile": 15, "layers": 1 } ]
+    },
+    {
+      "name": "start room south wall (center room entrance)", "axis": "x", "line": 4245, "start": 200, "count": 20, "yOffset": 40,
+      "openings": [ { "tile": 18, "layers": 2 } ]
+    },
+    {
+      "name": "boss area north wall", "axis": "x", "line": 1060, "start": 200, "count": 20, "yOffset": 50,
+      "openings": [ { "tile": 2, "layers": 1 } ]
+    }
+  ],
+
+  "fences": [
+    { "name": "center room 2F railing",           "center": [2140, 1050, 3255],       "halfExtents": [80, 400, 990] },
+    { "name": "center room stair railing",        "center": [2410, 1050, 2300],       "halfExtents": [270, 300, 40] },
+    { "name": "center room small floor railing",  "center": [4255.58, 1050, 2805],    "halfExtents": [40, 110, 1020] },
+    { "name": "start room stair railing (left)",  "center": [4276.01, 1050, 4900.77], "halfExtents": [40, 100, 120] },
+    { "name": "start room stair railing (right)", "center": [4276.01, 1050, 4365],    "halfExtents": [40, 100, 120] },
+    { "name": "after center exit stair railing",  "center": [3550, 1050, 1564],       "halfExtents": [40, 100, 200] }
+  ],
+
+  "lava": [
+    {
+      "name": "magma maze pit",
+      "note": "Damage while standing where the ground is below surfaceY inside min..max (the pit floor is 750, the maze paths 1375).",
+      "min": [0, 2735], "max": [1165, 3945],
+      "surfaceY": 1260,
+      "damagePerSecond": 30,
+      "visualCenter": [665.265, 3328.36],
+      "visualSize": [1500, 1500]
+    }
+  ],
+
+  "objectSizes": {
+    "chest": [70, 35, 38.5],
+    "door": [162, 112, 22.5],
+    "lever": [20, 30, 30]
+  },
+
+  "zones": [
+    { "id": 0, "name": "start room" },
+    { "id": 1, "name": "center room" },
+    { "id": 2, "name": "room after center exit" },
+    { "id": 3, "name": "fog room before boss" },
+    { "id": 4, "name": "boss room" }
+  ],
+
+  "players": {
+    "spawns": [ [500, 4680], [650, 4680], [800, 4680], [950, 4680] ],
+    "lookAt": [2050, 1500]
+  },
+
+  "monsters": [
+    { "id": 0,  "type": "magma", "position": [1706, 2045],       "lookAt": [1545, 3296], "zone": 1, "note": "center room 2F" },
+    { "id": 1,  "type": "magma", "position": [1705, 3695],       "lookAt": [1545, 3296], "zone": 1, "note": "center room 2F" },
+    { "id": 2,  "type": "magma", "position": [4790, 1205],       "lookAt": [1545, 3296], "zone": 2, "note": "room after center exit" },
+    { "id": 3,  "type": "magma", "position": [4675.15, 4515.6],  "lookAt": [800, 2671],  "zone": 0, "note": "in front of start room" },
+    { "id": 4,  "type": "magma", "position": [4724.52, 4877.16], "lookAt": [800, 2671],  "zone": 0, "note": "in front of start room" },
+    { "id": 5,  "type": "magma", "position": [4662.5, 2706.39],  "lookAt": [800, 2671],  "zone": 1, "note": "center room" },
+    { "id": 6,  "type": "magma", "position": [2006, 2045],       "lookAt": [800, 2671],  "zone": 1, "note": "center room" },
+    { "id": 7,  "type": "magma", "position": [1742.81, 2972.67], "lookAt": [800, 2671],  "zone": 1, "note": "center room 2F middle" },
+    { "id": 8,  "type": "magma", "position": [384, 1209],        "lookAt": [800, 2671],  "zone": 3, "note": "fog room before boss" },
+    { "id": 9,  "type": "golem", "position": [4760, 575],        "lookAt": [2029, 1500], "zone": 4, "note": "boss" },
+    { "id": 10, "type": "ogre",  "position": [3698, 4907.26],    "lookAt": [2029, 1500], "zone": 0, "note": "in front of start room" },
+    { "id": 11, "type": "ogre",  "position": [3725.89, 4545.97], "lookAt": [2029, 1500], "zone": 0, "note": "in front of start room" },
+    { "id": 12, "type": "ogre",  "position": [3298, 2752],       "lookAt": [2029, 1500], "zone": 1, "note": "center room, left of middle" },
+    { "id": 13, "type": "ogre",  "position": [3255, 3703.09],    "lookAt": [3256, 2662], "zone": 1, "note": "center room, right of middle" },
+    { "id": 14, "type": "ogre",  "position": [4610.76, 2142.85], "lookAt": [3256, 2662], "zone": 1, "note": "center room, top of small stairs" },
+    { "id": 15, "type": "ogre",  "position": [4668, 1640],       "lookAt": [3256, 2662], "zone": 2, "note": "after center exit, left" },
+    { "id": 16, "type": "ogre",  "position": [4240, 1139],       "lookAt": [3256, 2662], "zone": 2, "note": "after center exit, right" },
+    { "id": 17, "type": "ogre",  "position": [10036, 3532.05],   "lookAt": [3256, 2662], "zone": 4, "active": false,
+      "note": "Unused: was spawned off the map at x=10036 and belonged to no zone list. Kept only because the packet has 18 monster slots." }
+  ],
+
+  "objects": [
+    { "slot": 0,  "kind": "chest", "name": "start room chest",          "position": [4915.81, 4840],    "heightOffset": 40 },
+    { "slot": 1,  "kind": "chest", "name": "magma maze chest",          "position": [660.232, 4105.35], "heightOffset": 40 },
+    { "slot": 2,  "kind": "chest", "name": "chest before boss room",    "position": [860, 275],         "heightOffset": 40 },
+    { "slot": 3,  "kind": "chest", "name": "center room chest",         "position": [3555, 2000],       "heightOffset": 40 },
+    { "slot": 4,  "kind": "chest", "name": "chest behind center exit",  "position": [1350, 1208],       "heightOffset": 40, "rotated": true, "look": [0, 1] },
+    { "slot": 5,  "kind": "chest", "name": "chest near magma maze",     "position": [1350, 4120],       "heightOffset": 40 },
+    { "slot": 6,  "kind": "door",  "name": "start room door",           "position": [1165, 4700],       "heightOffset": 75, "rotated": true },
+    { "slot": 7,  "kind": "door",  "name": "door before magma room",    "position": [1170, 1450],       "heightOffset": 75, "rotated": true, "unlockZone": 2 },
+    { "slot": 8,  "kind": "door",  "name": "boss room entrance",        "position": [1165, 450],        "heightOffset": 75, "rotated": true },
+    { "slot": 9,  "kind": "door",  "name": "center room exit",          "position": [3935, 1815],       "heightOffset": 90, "unlockZone": 1 },
+    { "slot": 10, "kind": "door",  "name": "fog room door",             "position": [710, 1060],        "heightOffset": 70, "unlockZone": 3, "requiresLever": true },
+    { "slot": 11, "kind": "door",  "name": "center room entrance",      "position": [4700, 4242],       "heightOffset": 60, "unlockZone": 0 },
+    { "slot": 12, "kind": "lever", "name": "lever for the fog room door", "position": [360, 4250],      "y": 1475 },
+    { "slot": 13, "kind": "none",  "name": "unused slot (3D client draws a railing model here)", "position": [0, 0], "y": 0 }
+  ],
+
+  "debugWarps": [
+    { "key": "B", "position": [487, 589],         "zone": 4 },
+    { "key": "N", "position": [557.519, 1202.554], "zone": 3 }
+  ],
+
+  "stoneRain": { "zone": 4, "min": [1250, 200], "max": [4800, 900], "spawnY": 1800, "intervalMs": 500 }
+}

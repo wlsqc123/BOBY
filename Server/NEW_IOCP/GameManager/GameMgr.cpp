@@ -1,13 +1,198 @@
 #include "GameMgr.h"
 #include "iostream"
+#include <cmath>
 #include <random>
 
+namespace
+{
+std::string ExecutableDirectory()
+{
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string path(buf, n);
+    const size_t slash = path.find_last_of("\\/");
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+
+// 패킷 배열 크기와 슬롯 의미(몬스터 종류, 오브젝트 종류)는 클라이언트와 약속이므로 맵 파일이 지키는지 확인한다
+bool ValidateForProtocol(const mapdata::MapData &m, std::string &error)
+{
+    if (m.monsters.size() != MAX_NUM_OBJECT)
+        error = "monsters: expected " + std::to_string(MAX_NUM_OBJECT) + " entries (packet npcs[] size)";
+    else if (m.objects.size() != MAX_NUM_INTERACTION)
+        error = "objects: expected " + std::to_string(MAX_NUM_INTERACTION) + " entries (packet interactions[] size)";
+    else if (m.playerSpawns.size() < MAX_NUM_PLAYER)
+        error = "players.spawns: expected at least " + std::to_string(MAX_NUM_PLAYER) + " spawns";
+    if (!error.empty())
+        return false;
+
+    for (const auto &s : m.monsters)
+    {
+        const mapdata::MonsterType expected = s.id < NUM_MAGMA_MONSTERS                       ? mapdata::MonsterType::Magma
+                                              : s.id < NUM_MAGMA_MONSTERS + NUM_GOLEM_MONSTER ? mapdata::MonsterType::Golem
+                                                                                              : mapdata::MonsterType::Ogre;
+        if (s.type != expected)
+        {
+            error = "monsters[" + std::to_string(s.id) + "].type: clients expect " + mapdata::ToString(expected) +
+                    " in this slot";
+            return false;
+        }
+    }
+    for (const auto &o : m.objects)
+    {
+        const mapdata::ObjectKind expected = o.slot < NUM_CHEST_OBJECT ? mapdata::ObjectKind::Chest
+                                             : o.slot < NUM_CHEST_OBJECT + NUM_DOOR_OBJECT ? mapdata::ObjectKind::Door
+                                             : o.slot < NUM_CHEST_OBJECT + NUM_DOOR_OBJECT + NUM_LEVER_OBJECT
+                                                 ? mapdata::ObjectKind::Lever
+                                                 : mapdata::ObjectKind::None;
+        if (o.kind != expected)
+        {
+            error = "objects[" + std::to_string(o.slot) + "].kind does not match the slot clients expect";
+            return false;
+        }
+    }
+    return true;
+}
+
+Vector3 ToVector3(const mapdata::Vec3 &v)
+{
+    return Vector3(v.x, v.y, v.z);
+}
+
+mapdata::Vec3 ToVec3(const Vector3 &v)
+{
+    return mapdata::Vec3{v.x, v.y, v.z};
+}
+
+// 위에서 본 방향 (y = 0, 길이 1)
+Vector3 FlatDirection(float from_x, float from_z, float to_x, float to_z)
+{
+    Vector3 d(to_x - from_x, 0.f, to_z - from_z);
+    if (d.x == 0.f && d.z == 0.f)
+        return Vector3(1, 0, 0);
+    return d.normalized();
+}
+
+XMFLOAT3 NpcHalfExtents(Monster mob)
+{
+    switch (mob)
+    {
+    case MAGMA: return XMFLOAT3(OBB_SCALE_Magmaa_X, OBB_SCALE_Magmaa_Y, OBB_SCALE_Magmaa_Z);
+    case GOLEM: return XMFLOAT3(OBB_SCALE_Golem_X, OBB_SCALE_Golem_Y, OBB_SCALE_Golem_Z);
+    default: return XMFLOAT3(OBB_SCALE_Orge_X, OBB_SCALE_Orge_Y, OBB_SCALE_Orge_Z);
+    }
+}
+
+// 무기 수치 (Common/GameBalance.h). 게임 시작과 부활 때 같은 값을 쓴다.
+void ApplyWeaponStats(Player &pl)
+{
+    balance::WeaponStats w = balance::kRifle;
+    switch (pl.wp_type)
+    {
+    case WeaponShotgun: w = balance::kShotgun; break;
+    case WeaponSniper: w = balance::kSniper; break;
+    default: break;
+    }
+    pl.status.attackDamage = w.damage;
+    pl.status.attackSpeed = w.attackSpeed;
+    pl.status.maxAmmo = w.maxAmmo;
+    pl.status.ammo = w.maxAmmo;
+}
+
+const balance::MonsterStats &MonsterBalance(Monster mob)
+{
+    return mob == MAGMA ? balance::kMagma : mob == GOLEM ? balance::kGolem : balance::kOgre;
+}
+
+float SecondsBetween(chrono::system_clock::time_point from, chrono::system_clock::time_point to)
+{
+    return chrono::duration<float>(to - from).count();
+}
+
+// ---- 클라이언트 입력 검증
+
+bool IsFinite(const Vector3 &v)
+{
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+// 수평 방향(길이 1)으로 만든다. NaN / 무한대 / 길이 0 이면 false
+// (예전에는 받은 값을 그대로 이동에 곱해서, 길이 10 짜리 벡터를 보내면 10배 빨라졌다)
+bool ToFlatUnit(const Vector3 &v, Vector3 *out)
+{
+    if (!IsFinite(v))
+        return false;
+    const float len = sqrtf(v.x * v.x + v.z * v.z);
+    if (len < 1e-4f)
+        return false;
+    *out = Vector3(v.x / len, 0.f, v.z / len);
+    return true;
+}
+
+// 3D 방향(길이 1)으로 만든다. NaN / 무한대 / 길이 0 이면 false
+bool ToUnit(const Vector3 &v, Vector3 *out)
+{
+    if (!IsFinite(v))
+        return false;
+    const float len = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len < 1e-4f)
+        return false;
+    *out = Vector3(v.x / len, v.y / len, v.z / len);
+    return true;
+}
+
+constexpr float kLootRange = 300.f;     // 상자에서 아이템을 꺼낼 수 있는 수평 거리
+constexpr float kMaxShotBudget = 2.f;   // 사격 여유분 (네트워크 지연으로 입력이 몰려 와도 정상 사격은 통과)
+} // namespace
+
+bool GameMgr::cheatsEnabled = false;
+bool GameMgr::mergePackets = true;
+std::atomic<long long> GameMgr::packetsQueued{0};
+
+const mapdata::World &GameMgr::SharedWorld()
+{
+    // 함수 안 static 초기화는 한 번만, 스레드 안전하게 실행된다
+    static const mapdata::World *world = []() {
+        auto *w = new mapdata::World;
+        std::string error;
+        const std::string exe_dir = ExecutableDirectory();
+        if (!w->LoadFirst(mapdata::World::CandidatePaths(exe_dir), error) || !ValidateForProtocol(w->data, error))
+        {
+            LOG_ERROR("[map] failed to load the map: %s", error.c_str());
+            LOG_ERROR("[map] put Map/boby_map.json and Map/map1.raw next to the server executable");
+            g_log.Flush();
+            exit(1);
+        }
+        LOG_INFO("[map] loaded %s (%zu wall tiles -> %zu boxes, %zu fences, %zu zones)", w->path.c_str(),
+                 w->data.WallTiles().size(), w->wallBoxes.size(), w->fenceBoxes.size(), w->data.zones.size());
+        return w;
+    }();
+    return *world;
+}
+
+const mapdata::NavGrid &GameMgr::SharedNav(Monster mob)
+{
+    // 몸 크기가 다르면 지나갈 수 있는 곳도 다르므로 종류마다 격자를 하나씩 만든다
+    static const mapdata::NavGrid *grids = []() {
+        const mapdata::World &world = SharedWorld();
+        auto *g = new mapdata::NavGrid[3];
+        const Monster kinds[3] = {MAGMA, GOLEM, OGRE};
+        for (int i = 0; i < 3; ++i)
+        {
+            const XMFLOAT3 h = NpcHalfExtents(kinds[i]);
+            g[i].Build(world, mapdata::Vec3{h.x, h.y, h.z}, world.data.physics.npcHeightOffset);
+        }
+        LOG_INFO("[map] navigation grids %dx%d (cell %.0f)", g[0].Width(), g[0].Depth(), g[0].CellSize());
+        return g;
+    }();
+    return grids[mob == MAGMA ? 0 : mob == GOLEM ? 1 : 2];
+}
 
 GameMgr::GameMgr():
+    world_(&SharedWorld()),
     currentZoneLevel_(0),
     roomId(0),
     playerIds{},
-    mapData(std::make_unique<CHeightMapImage>(_T("mapImage/map1.raw"), MAP_WIDTH, MAP_HEIGHT, Vector3(SCALE_X, SCALE_Y, SCALE_Z))),
     currentUpdateTime(chrono::system_clock::now())
 {
 }
@@ -19,10 +204,27 @@ GameMgr::~GameMgr()
 
 void GameMgr::InitGame(int id[4])
 {
-    float pos_x = 0.0f, pos_y = 0.0f, pos_z = 0.0f;
-    zones_.reserve(5);
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    const mapdata::MapData &map = world_->data;
+    const auto now = chrono::system_clock::now();
+
+    // 같은 방을 다시 쓸 때 이전 게임의 상태가 남지 않게 비운다
+    npc_.clear();
+    interactions_.clear();
+    objectBoxes_.clear();
+    zones_.clear();
+    rangeAttacks_.clear();
+    stoneAttacks_.clear();
+    isSlowed_ = false;
+    isEnding = false;
+    outbox_.clear();
+    tickCount_ = 0;
+    snapshotTick_ = 0;
+    endSent_ = false;
+
     currentZoneLevel_ = 0;
-    lastStoneAttackTime_ = chrono::system_clock::now();
+    lastStoneAttackTime_ = now;
+    startTime = now;
     roomId = arr_player[id[0]].r_id;
 
     //PLAYER
@@ -34,392 +236,141 @@ void GameMgr::InitGame(int id[4])
 
         for (int i = 0; i != MAX_NUM_PLAYER; ++i)
         {
-            int p_id = playerIds[i];
-            arr_player[p_id].id = p_id;
+            // i: 방 안의 순서 (시작 위치 번호), p_id: 전체 플레이어 배열 번호
+            const int p_id = playerIds[i];
+            Player &pl = arr_player[p_id];
+            pl.id = p_id;
+            playerActive_[i] = true;
 
-            pos_x = 500 + p_id * ((2300.f - 1700.f) / MAX_NUM_PLAYER);
-            pos_z = 4680.0f;
-            pos_y = mapData->GetHeight(pos_x, pos_z) * mapData->GetScale().y + 100.f;
-
-            Vector3 pos{pos_x, pos_y, pos_z};
-            arr_player[i].InitPos = pos;
-            arr_player[i].CurPos = pos;
-            arr_player[i].PrevPos = pos;
-            arr_player[i].status.hp = arr_player[i].status.maxhp = 100;
-
-            switch (arr_player[i].wp_type)
+            // 이전 게임(같은 슬롯의 이전 접속자 포함)의 능력치 버프, 아이템, 탄 상태가 남지 않게 초기화
+            pl.status = player_status();
+            pl.pl_items.clear();
+            pl.activeItem = ItemEmpty;
+            pl.currentItem = ItemEmpty;
+            pl.reloadEnable = false;
+            for (auto &b : pl.bullet)
             {
-            case WeaponRifle:
-                arr_player[i].status.attackSpeed = 0.15f;
-                arr_player[i].status.maxAmmo = 30;
-                arr_player[i].status.ammo = 30;
-                arr_player[i].status.attackDamage = 7.f;
-                break;
-            case WeaponShotgun:
-                arr_player[i].status.attackSpeed = 0.5f;
-                arr_player[i].status.maxAmmo = 7;
-                arr_player[i].status.ammo = 7;
-                arr_player[i].status.attackDamage = 5.f;
-
-                break;
-            case WeaponSniper:
-                arr_player[i].status.attackSpeed = 1.0f;
-                arr_player[i].status.maxAmmo = 5;
-                arr_player[i].status.ammo = 5;
-                arr_player[i].status.attackDamage = 40.f;
-
-                break;
-            default:
-                cout << "type error" << endl;
-                break;
+                b.isInUse = false;
+                b.type = NoneType;
             }
-            arr_player[i].state = NoneState;
 
-            Vector3 look_vector = {pos_x - 2050.f, 0, pos_z - 1500.f};
-            look_vector = look_vector.normalized();
-            arr_player[i].pl_look = look_vector;
-            arr_player[i].OOBB = BoundingOrientedBox(arr_player[i].CurPos,
-                                                     XMFLOAT3(OBB_SCALE_PLAYER_X, OBB_SCALE_PLAYER_Y,
-                                                              OBB_SCALE_PLAYER_Z), XMFLOAT4(0, 0, 0, 1));
-            arr_player[i].cam_look = {1, 0, 0};
+            const mapdata::Vec2 spawn = map.playerSpawns[i];
+            Vector3 pos(spawn.x, world_->GroundY(spawn.x, spawn.z, map.physics.playerHeightOffset), spawn.z);
+            pl.InitPos = pos;
+            pl.CurPos = pos;
+            pl.PrevPos = pos;
+            pl.fallSpeed = 0.f;
+            pl.lavaDamage = 0.f;
+            pl.lastMoveTime = now;
+            pl.shotBudget = 1.f;
+            pl.lastInputSeq = 0;
+            pl.status.hp = pl.status.maxhp = 100;
+
+            ApplyWeaponStats(pl);
+            pl.state = NoneState;
+
+            pl.pl_look = FlatDirection(pos.x, pos.z, map.playerLookAt.x, map.playerLookAt.z);
+            pl.OOBB = BoundingOrientedBox(pl.CurPos, XMFLOAT3(OBB_SCALE_PLAYER_X, OBB_SCALE_PLAYER_Y, OBB_SCALE_PLAYER_Z),
+                                          XMFLOAT4(0, 0, 0, 1));
+            pl.cam_look = {1, 0, 0};
 
             for (int j = 0; j < ItemTypeCount; ++j)
             {
                 auto item = static_cast<ITEM_TYPE>(j);
-                arr_player[i].pl_items.insert({item, 0});
+                pl.pl_items.insert({item, 0});
             }
         }
     }
 
-    //NPC
+    //NPC: 위치, 바라보는 곳, 구역은 맵 파일. 종류별 능력치는 여기.
     {
         npc_.reserve(MAX_NUM_OBJECT);
 
-        NPC new_npc;
-        pos_x = static_cast<float>(rand() % 2000 + 250);
-        pos_z = static_cast<float>(rand() % 2000 + 250);
-        new_npc.CurPos = {pos_x, mapData->GetHeight(pos_x, pos_z) * mapData->GetScale().y + 80, pos_z};
-        new_npc.InitPos = new_npc.CurPos;
-        new_npc.speed = 8;
-        new_npc.state = NoneState;
+        for (const auto &spawn : map.monsters)
+        {
+            NPC new_npc;
+            new_npc.id = spawn.id;
+            new_npc.state = NoneState;
+            new_npc.zoneNum = spawn.zone;
+            new_npc.fallSpeed = 0.f;
+            new_npc.isAttack = false;
+            new_npc.attackPacketEnable = false;
+            new_npc.destPl = playerIds[0];
 
-
-        for (int i = 0; i < NUM_MAGMA_MONSTERS; ++i)
-        {
-            new_npc.mob = MAGMA;
-            new_npc.OOBB.Extents = {OBB_SCALE_Magmaa_X, OBB_SCALE_Magmaa_Y, OBB_SCALE_Magmaa_Z};
-            new_npc.hp = 200;
-            new_npc.attackRange = 1300;
-            new_npc.sight = 1500;
-            new_npc.coolTime = 1000;
-            npc_.emplace_back(new_npc);
-        }
-        for (int i = 0; i < NUM_GOLEM_MONSTER; ++i)
-        {
-            new_npc.mob = GOLEM;
-            new_npc.OOBB.Extents = {OBB_SCALE_Golem_X, OBB_SCALE_Golem_Y, OBB_SCALE_Golem_Z};
-            new_npc.hp = 3500;
-            new_npc.attackRange = 300;
-            new_npc.sight = 350;
-            new_npc.speed = 10;
-            new_npc.coolTime = 1800;
-            npc_.emplace_back(new_npc);
-        }
-        for (int i = 0; i < NUM_ORGE_MONSTER; ++i)
-        {
-            new_npc.mob = OGRE;
-            new_npc.OOBB.Extents = {OBB_SCALE_Orge_X, OBB_SCALE_Orge_Y, OBB_SCALE_Orge_Z};
-            new_npc.hp = 250;
-            new_npc.attackRange = 150;
-            new_npc.speed = 8;
-            new_npc.sight = 500;
-            new_npc.coolTime = 1000;
-            npc_.emplace_back(new_npc);
-        }
-
-        for (int i = 0; i < MAX_NUM_OBJECT; ++i)
-        {
-            int rand = i % 4;
-            switch (rand)
+            switch (spawn.type)
             {
-            case 0:
-                npc_[i].Lookvec = npc_[i].CurPos;
-                npc_[i].Lookvec.x += 1;
-                npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-                break;
-
-            case 1:
-                npc_[i].Lookvec = npc_[i].CurPos;
-                npc_[i].Lookvec.x -= 1;
-                npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-                break;
-
-            case 2:
-                npc_[i].Lookvec = npc_[i].CurPos;
-                npc_[i].Lookvec.z += 1;
-                npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-                break;
-
-            case 3:
-                npc_[i].Lookvec = npc_[i].CurPos;
-                npc_[i].Lookvec.z -= 1;
-                npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-                break;
-
-            default:
-                break;
+            case mapdata::MonsterType::Magma: new_npc.mob = MAGMA; break;
+            case mapdata::MonsterType::Golem: new_npc.mob = GOLEM; break;
+            case mapdata::MonsterType::Ogre: new_npc.mob = OGRE; break;
             }
+            // 체력, 감지 범위, 사거리, 속도, 공격 간격 (Common/GameBalance.h)
+            const balance::MonsterStats &stats = MonsterBalance(new_npc.mob);
+            new_npc.hp = stats.hp;
+            new_npc.sight = static_cast<int>(stats.sight);
+            new_npc.attackRange = static_cast<int>(stats.attackRange);
+            new_npc.speed = stats.speed;
+            new_npc.coolTime = stats.coolTimeMs;
+
+            float x = spawn.position.x, z = spawn.position.z;
+            if (!spawn.active)
+            {
+                // 쓰지 않는 몬스터: 죽은 상태로 맵 밖에 둔다 (패킷 슬롯만 차지)
+                x = -1000.f;
+                z = -1000.f;
+                new_npc.hp = 0;
+                new_npc.state = Dead;
+                new_npc.time_death = now - chrono::seconds(10);
+            }
+            new_npc.CurPos = Vector3(x, world_->GroundY(x, z, map.physics.npcHeightOffset), z);
+            new_npc.InitPos = new_npc.CurPos;
+            new_npc.PrevPos = new_npc.CurPos;
+            new_npc.Lookvec = FlatDirection(spawn.position.x, spawn.position.z, spawn.lookAt.x, spawn.lookAt.z);
+            new_npc.OOBB = BoundingOrientedBox(new_npc.CurPos, NpcHalfExtents(new_npc.mob), XMFLOAT4(0, 0, 0, 1));
+            npc_.push_back(new_npc);
         }
-
-        Vector3 mob_look;
-
-        //중앙 방 2층 2마리
-        npc_[0].CurPos.x = 1706.f;
-        npc_[0].CurPos.z = 2045.f;
-        npc_[0].zoneNum = 1;
-        npc_[1].CurPos.x = 1705.f;
-        npc_[1].CurPos.z = 3695.f;
-        npc_[1].zoneNum = 1;
-
-        //중앙방 출구후 방 1마리
-        npc_[2].CurPos.x = 4790.f;
-        npc_[2].CurPos.z = 1205.f;
-        npc_[2].zoneNum = 2;
-        mob_look = {1545.f, 0.f, 3296.f};
-
-        for (int i = 0; i < 3; ++i)
-        {
-            npc_[i].Lookvec = mob_look - npc_[i].CurPos;
-            npc_[i].Lookvec.y = 0.f;
-            npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-        }
-        //시작방 앞 2마리
-        npc_[3].CurPos.x = 4675.15f;
-        npc_[3].CurPos.z = 4515.6f;
-        npc_[3].zoneNum = 0;
-        npc_[4].CurPos.x = 4724.52f;
-        npc_[4].CurPos.z = 4877.16f;
-        npc_[4].zoneNum = 0;
-        //중앙방 3마리
-        npc_[5].CurPos.x = 4662.5f;
-        npc_[5].CurPos.z = 2706.39f;
-        npc_[5].zoneNum = 1;
-        npc_[6].CurPos.x = 2006.f;
-        npc_[6].CurPos.z = 2045.f;
-        npc_[6].zoneNum = 1;
-        npc_[7].CurPos.x = 1742.81;
-        npc_[7].CurPos.z = 2972.67f;
-        npc_[7].zoneNum = 1; //중앙 2층 한가운데
-
-        //보스전방
-        npc_[8].CurPos.x = 384;
-        npc_[8].CurPos.z = 1209;
-        npc_[8].zoneNum = 3;
-        mob_look = {800.f, 0.f, 2671.f};
-
-        for (int i = 3; i < 9; ++i)
-        {
-            npc_[i].Lookvec = mob_look - npc_[i].CurPos;
-            npc_[i].Lookvec.y = 0.f;
-            npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-        }
-
-        //보스
-        npc_[9].CurPos.x = 4760.f;
-        npc_[9].CurPos.z = 575.f;
-        npc_[9].zoneNum = 4;
-
-
-        mob_look = {1545.f, 0.f, 3296.f};
-
-        npc_[9].Lookvec = mob_look - npc_[9].CurPos;
-        npc_[9].Lookvec.y = 0.f;
-        npc_[9].Lookvec = npc_[9].Lookvec.normalized();
-
-        npc_[9].PrevPos = npc_[9].CurPos;
-
-        //시작방 앞 2마리
-        npc_[10].CurPos.x = 3698.f;
-        npc_[10].CurPos.z = 4907.26f;
-        npc_[10].zoneNum = 0;
-        npc_[11].CurPos.x = 3725.89f;
-        npc_[11].CurPos.z = 4545.97f;
-        npc_[11].zoneNum = 0;
-
-        //중앙 방배치몹
-        npc_[12].CurPos.x = 3298.f;
-        npc_[12].CurPos.z = 2752.f;
-        npc_[12].zoneNum = 1; //중앙방 맵 한가운데 왼쪽몹
-
-        mob_look = {2029.f, 0.f, 1500.f};
-
-        for (int i = 9; i < 13; ++i)
-        {
-            npc_[i].Lookvec = mob_look - npc_[i].CurPos;
-            npc_[i].Lookvec.y = 0.f;
-            npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-        }
-
-
-        npc_[13].CurPos.x = 3255.0f;
-        npc_[13].CurPos.z = 3703.09f;
-        npc_[13].zoneNum = 1; //중앙방 한가운데 오른쪽몹
-        npc_[14].CurPos.x = 4610.76f;
-        npc_[14].CurPos.z = 2142.85f;
-        npc_[14].zoneNum = 1; //중앙방 작은계단위
-
-        //중앙방 출구 후 2마리
-        npc_[15].CurPos.x = 4668.f;
-        npc_[15].CurPos.z = 1640.f;
-        npc_[15].zoneNum = 2; //출구 바라보고 왼쪽
-        npc_[16].CurPos.x = 4240.f;
-        npc_[16].CurPos.z = 1139.f;
-        npc_[16].zoneNum = 2; //출구 바라보고 오른쪽
-
-        //이상한놈들
-        npc_[17].CurPos.x = 10036.f;
-        npc_[17].CurPos.z = 3532.05f;
-        npc_[17].zoneNum = 4;
-
-        mob_look = {3256.f, 0.f, 2662.f};
-
-        for (int i = 13; i < 18; ++i)
-        {
-            npc_[i].Lookvec = mob_look - npc_[i].CurPos;
-            npc_[i].Lookvec.y = 0.f;
-            npc_[i].Lookvec = npc_[i].Lookvec.normalized();
-        }
-        for (auto &p : npc_)
-        {
-            p.PrevPos = p.CurPos = GetPositionToHeightMap(p.CurPos.x, p.CurPos.z, 80);
-            Matrix4x4 temp = Matrix4x4::identity;
-            temp = temp.Translate(p.CurPos);
-            p.OOBB.Transform(p.OOBB, XMLoadFloat4x4(&temp));
-        }
-        //
-
     }
 
-    ///static object
+    //상자, 문, 레버: 위치와 열림 조건은 맵 파일
     {
         interactions_.reserve(MAX_NUM_INTERACTION);
 
         std::random_device rd;
-
         std::mt19937 gen(rd());
-
         std::uniform_int_distribution<int> dis(0, 8);
 
-        for (int i = 0; i < NUM_CHEST_OBJECT; ++i)
+        for (const auto &def : map.objects)
         {
-            INTERACTION new_object;
-            new_object.objectName = CHEST;
-            new_object.OOBB.Extents = {OBB_SCALE_Chest_X, OBB_SCALE_Chest_Y, OBB_SCALE_Chest_Z};
-            item_status item;
-            item.getEnable = false;
-            item.item = static_cast<ITEM_TYPE>(dis(gen));
-            new_object.item.push_back(item);
-            item.item = static_cast<ITEM_TYPE>(dis(gen));
-            new_object.item.push_back(item);
-            item.item = static_cast<ITEM_TYPE>(dis(gen));
-            new_object.item.push_back(item);
-            item.item = static_cast<ITEM_TYPE>(dis(gen));
-            new_object.item.push_back(item);
-            new_object.zoneNum = 99;
-            interactions_.emplace_back(new_object);
+            INTERACTION object;
+            object.id = def.slot;
+            object.type = 0;
+            object.state = NoneState;
+            object.interactEnable = false;
+            object.zoneNum = def.unlockZone >= 0 ? def.unlockZone : 99;
+            switch (def.kind)
+            {
+            case mapdata::ObjectKind::Chest: object.objectName = CHEST; break;
+            case mapdata::ObjectKind::Door: object.objectName = DOOR; break;
+            case mapdata::ObjectKind::Lever: object.objectName = LEVER; break;
+            case mapdata::ObjectKind::None: object.objectName = MUD; break;
+            }
+            if (def.kind == mapdata::ObjectKind::Chest)
+            {
+                for (int k = 0; k < 4; ++k)
+                {
+                    item_status item;
+                    item.getEnable = false;
+                    item.item = static_cast<ITEM_TYPE>(dis(gen));
+                    object.item.push_back(item);
+                }
+            }
+
+            const mapdata::Aabb box = world_->ObjectBox(def);
+            object.Pos = ToVector3(world_->ObjectCenter(def));
+            object.Lookvec = Vector3(def.look.x, 0.f, def.look.z);
+            object.OOBB = BoundingOrientedBox(object.Pos, ToVector3(box.Half()), XMFLOAT4(0, 0, 0, 1));
+            interactions_.push_back(object);
+            objectBoxes_.push_back(box);
         }
-        for (int i = 0; i < NUM_DOOR_OBJECT; ++i)
-        {
-            INTERACTION new_object;
-            new_object.objectName = DOOR;
-            new_object.OOBB.Extents = {OBB_SCALE_Door_X, OBB_SCALE_Door_Y, OBB_SCALE_Door_Z};
-            new_object.zoneNum = 99;
-            interactions_.emplace_back(new_object);
-        }
-        for (int i = 0; i < NUM_LEVER_OBJECT; ++i)
-        {
-            INTERACTION new_object;
-            new_object.objectName = LEVER;
-            new_object.OOBB.Extents = {OBB_SCALE_Lever_X, OBB_SCALE_Lever_Y, OBB_SCALE_Lever_Z};
-            new_object.zoneNum = 99;
-            interactions_.emplace_back(new_object);
-        }
-
-        INTERACTION new_object;
-        new_object.objectName = MUD;
-        new_object.OOBB.Extents = {0, 0, 0};
-        interactions_.emplace_back(new_object);
-
-        /*new_object;
-        new_object.objectName = MUD;
-        new_object.OOBB.Extents = { 0, 0, 0 };
-        interaction.emplace_back(new_object);*/
-        /*
-            INTERACTION new_object;
-            new_object.objectName = ROCKS;
-            new_object.OOBB.Extents = { 0, 0, 0 };
-            interaction.emplace_back(new_object);
-
-            new_object.objectName = ROCKS;
-            new_object.OOBB.Extents = { 0, 0, 0 };
-            interaction.emplace_back(new_object);
-
-            INTERACTION new_object;
-            new_object.objectName = MUD;
-            new_object.OOBB.Extents = { 0, 0, 0 };
-            interaction.emplace_back(new_object);
-
-        for (int i = 0; i < 3; ++i) {
-             INTERACTION new_object;
-             new_object.objectName = STONE;
-             new_object.OOBB.Extents = { 0, 0, 0 };
-             interaction.emplace_back(new_object);
-            }*/
-
-        //  4699.98 4273.8
-        //  3933.29 1773.41
-        //  708.688 1029.33
-
-        //상자
-        interactions_[0].Pos = GetPositionToHeightMap(4915.81, 4840, 40); //시작방
-        interactions_[1].Pos = GetPositionToHeightMap(660.232, 4105.35, 40); //마그마 미로방
-        interactions_[2].Pos = GetPositionToHeightMap(860, 275, 40); //보스방앞
-        interactions_[3].Pos = GetPositionToHeightMap(3555, 2000, 40); //중앙 방 내부 상자
-        interactions_[4].Pos = GetPositionToHeightMap(1350, 1208, 40); //중앙 방 출구후 뒤 상자
-        interactions_[5].Pos = GetPositionToHeightMap(1350, 4120, 40);
-        //문                 
-        interactions_[6].Pos = GetPositionToHeightMap(1165, 4700, 75); //시작방
-        interactions_[7].Pos = GetPositionToHeightMap(1170, 1450, 75); //마그마방 직전
-        interactions_[7].zoneNum = 2;
-        interactions_[8].Pos = GetPositionToHeightMap(1165, 450, 75); //보스방 입구
-        interactions_[9].Pos = GetPositionToHeightMap(3935, 1815, 90); //중앙방 출구
-        interactions_[9].zoneNum = 1;
-        interactions_[10].Pos = GetPositionToHeightMap(710, 1060, 70); //보스방 전전방
-        interactions_[10].zoneNum = 3;
-        interactions_[11].Pos = GetPositionToHeightMap(4700, 4242, 60); //중앙방 입구
-        interactions_[11].zoneNum = 0;
-        //레버
-        //interaction[11].Pos = Vector3(1630, 540, 2680);
-
-        interactions_[12].Pos = Vector3(360, 1475, 4250);
-
-        Matrix4x4 world;
-        Quaternion qua = Quaternion::AngleAxis(90, Vector3(0, 1, 0));
-        world = Matrix4x4::Rotate(qua);
-        interactions_[4].OOBB.Transform(interactions_[4].OOBB, XMLoadFloat4x4(&world));
-        interactions_[6].OOBB.Transform(interactions_[6].OOBB, XMLoadFloat4x4(&world));
-        interactions_[7].OOBB.Transform(interactions_[7].OOBB, XMLoadFloat4x4(&world));
-        interactions_[8].OOBB.Transform(interactions_[8].OOBB, XMLoadFloat4x4(&world));
-        for (auto &p : interactions_)
-        {
-            world = Matrix4x4::identity;
-            world._41 = p.Pos.x, world._42 = p.Pos.y, world._43 = p.Pos.z;
-            p.OOBB.Transform(p.OOBB, XMLoadFloat4x4(&world));
-            p.Lookvec = Vector3(-1, 0, 0);
-            p.state = NoneState;
-            p.interactEnable = false;
-        }
-        interactions_[4].Lookvec = Vector3(0, 0, 1);
     }
 
     rangeAttacks_.reserve(20);
@@ -442,7 +393,7 @@ void GameMgr::InitGame(int id[4])
     {
         RangeAttack ra;
         ra.pos = Vector3(0, 0, 0);
-        ra.speed = 10;
+        ra.speed = 600; // 낙석: 초당 낙하 거리 (예전 틱당 10)
         ra.OOBB.Center = ra.pos;
         ra.OOBB.Extents = Vector3(50, 37, 75);
         ra.activeEnable = false;
@@ -452,241 +403,204 @@ void GameMgr::InitGame(int id[4])
     {
         RangeAttack ra;
         ra.pos = Vector3(0, 0, 0);
-        ra.speed = 10;
+        ra.speed = 600; // 낙석: 초당 낙하 거리 (예전 틱당 10)
         ra.OOBB.Center = ra.pos;
         ra.OOBB.Extents = Vector3(30, 22.5, 37);
         ra.activeEnable = false;
         stoneAttacks_.push_back(ra);
     }
-    // WALL
+
+    // 구역: 맵 파일의 구역 순서대로, 각 구역의 몬스터는 monsters[].zone 에서
+    for (const auto &z : map.zones)
     {
-        constexpr int x_objects = 20;
-        constexpr int y_objects = 3;
-        constexpr int z_objects = 7;
+        ZONE zone;
+        zone.isClear = false;
+        zone.monsterID = z.monsters;
+        zones_.push_back(zone);
+    }
 
-        constexpr float wall_size = 250;
-        float x_pos, y_pos, z_pos;
-        float height = 1000;
+    QueueGameStart(); // 첫 스냅샷보다 먼저 나가도록 같은 outbox 에 넣는다
+    isRunning = true;
+}
 
-        for (int i = 0, x = 0; x < x_objects; x++)
+GameMgr::PlayerList GameMgr::RoomPlayers() const
+{
+    PlayerList players;
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i])
+            players.items[players.count++] = &arr_player[playerIds[i]];
+    return players;
+}
+
+bool GameMgr::IsActivePlayer(int globalId) const
+{
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i] && playerIds[i] == globalId)
+            return true;
+    return false;
+}
+
+int GameMgr::RemovePlayer(int globalId)
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    int remaining = 0;
+    for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+    {
+        if (playerActive_[i] && playerIds[i] == globalId)
         {
-            for (int z = 0; z < z_objects; z++)
-            {
-                for (int y = 0; y < y_objects; y++)
-                {
-                    Structure structure;
-                    structure.type = wall;
-
-                    if (z == 0)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = z * wall_size * 3 + 100;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-
-                        x_pos = z * wall_size * 3 + 100;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if (z == z_objects - 1)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 5045.f;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-
-
-                        x_pos = 5045.f;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if ((x != 1 && x != 5 && x != x_objects - 2) || y != 0)
-                    {
-                        x_pos = 1170;
-                        z_pos = x * wall_size + 200;
-                        y_pos = height + 55 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 20, wall_size / 2, wall_size / 2));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-
-                    if ((x != 15 || y != 0))
-                    {
-                        if (x != 1 && x != 2 || y == 2)
-                        {
-                            x_pos = x * wall_size + 200;
-                            z_pos = 1815;
-                            y_pos = height - 50 + wall_size * (0.5f + y);
-                            structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                            structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                            structure.OOBB = BoundingOrientedBox(structure.center, structure.extend,
-                                                                 XMFLOAT4(0, 0, 0, 1));
-                            structures_.push_back(structure);
-                        }
-                    }
-
-                    if ((x != x_objects - 2 || y == 2))
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 4245.f;
-                        y_pos = height + 40 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-                    if (x != 2 || y != 0)
-                    {
-                        x_pos = x * wall_size + 200;
-                        z_pos = 1060;
-                        y_pos = height + 50 + wall_size * (0.5f + y);
-                        structure.center = (XMFLOAT3(x_pos, y_pos, z_pos));
-                        structure.extend = (XMFLOAT3(wall_size / 2, wall_size / 2, wall_size / 20));
-                        structure.OOBB = BoundingOrientedBox(structure.center, structure.extend, XMFLOAT4(0, 0, 0, 1));
-                        structures_.push_back(structure);
-                    }
-                }
-            }
+            // 나갈 때의 모습을 남겨 두고 (죽은 상태로) 슬롯을 놓는다
+            const Player &pl = arr_player[globalId];
+            player_packet gone{};
+            gone.id = static_cast<unsigned short>(i);
+            gone.position = pl.CurPos;
+            gone.lookDirection = pl.pl_look;
+            gone.cameraLook = pl.cam_look;
+            gone.status.healthPoints = 0;
+            gone.status.maxHealthPoints = pl.status.maxhp;
+            gone.status.attackSpeed = pl.status.attackSpeed;
+            gone.state = Dead;
+            gone.currentItem = ItemEmpty;
+            departed_[i] = gone;
+            playerActive_[i] = false;
+        }
+        remaining += playerActive_[i] ? 1 : 0;
+    }
+    // 나간 플레이어를 쫓던 몬스터는 멈춘다
+    for (auto &npc : npc_)
+    {
+        if (npc.destPl == globalId && (npc.state == Hit || npc.state == Attacking))
+        {
+            npc.state = NoneState;
+            npc.isAttack = false;
+            npc.attackPacketEnable = false;
         }
     }
+    return remaining;
+}
 
-    //중앙방 큰 2층 난간
+void GameMgr::SessionInfo(int &playSeconds, bool &cleared, int &clearSeconds) const
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    const auto until = isEnding ? endTime : chrono::system_clock::now();
+    playSeconds = static_cast<int>(chrono::duration_cast<chrono::seconds>(until - startTime).count());
+    cleared = isEnding;
+    clearSeconds = isEnding ? playSeconds : 0;
+}
+
+void GameMgr::EndGame()
+{
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    isRunning = false;
+    outbox_.clear();
+    for (bool &active : playerActive_)
+        active = false;
+}
+
+std::vector<const mapdata::Aabb *> GameMgr::CollectBlockers() const
+{
+    std::vector<const mapdata::Aabb *> blockers;
+    blockers.reserve(world_->wallBoxes.size() + world_->fenceBoxes.size() + objectBoxes_.size());
+    world_->AppendStaticBlockers(blockers);
+    const std::vector<const mapdata::Aabb *> objects = CollectObjectBlockers();
+    blockers.insert(blockers.end(), objects.begin(), objects.end());
+    return blockers;
+}
+
+std::vector<const mapdata::Aabb *> GameMgr::CollectObjectBlockers() const
+{
+    std::vector<const mapdata::Aabb *> blockers;
+    for (size_t i = 0; i < interactions_.size(); ++i)
     {
-        //2층위 난간
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-        xPos = 2140;
-        yPos = 1050;
-        zPos = 3255;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(80, 400, 990));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
-        //계단 난간
-
-        xPos = 2410;
-        yPos = 1050;
-        zPos = 2300;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(270, 300, 40));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
+        const INTERACTION &o = interactions_[i];
+        if (o.objectName == MUD)
+            continue; // 미사용 슬롯
+        if (o.objectName == DOOR && o.interactEnable)
+            continue; // 열린 문
+        blockers.push_back(&objectBoxes_[i]);
     }
+    return blockers;
+}
 
-    //중앙방 작은 층 난간
+bool GameMgr::AllLeversPulled() const
+{
+    for (const auto &o : interactions_)
+        if (o.objectName == LEVER && !o.interactEnable)
+            return false;
+    return true;
+}
+
+bool GameMgr::HasLineOfSight(const Vector3 &from, const Vector3 &to) const
+{
+    const Vector3 delta = to - from;
+    const float distance = delta.length();
+    if (distance < 1.f)
+        return true;
+    const Vector3 dir = delta / distance;
+    if (StaticHitDistance(from, dir, distance) < distance)
+        return false;
+    const mapdata::Vec3 o = ToVec3(from), d = ToVec3(dir);
+    for (size_t i = 0; i < interactions_.size(); ++i)
     {
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-
-        xPos = 4255.58;
-        yPos = 1050;
-        zPos = 2805;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 110, 1020));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
+        if (interactions_[i].objectName != DOOR || interactions_[i].interactEnable)
+            continue; // 닫힌 문만 시야를 가린다
+        float t;
+        if (mapdata::physics::RayAabb(o, d, objectBoxes_[i], &t) && t < distance)
+            return false;
     }
+    return true;
+}
 
-    //시작방 난간
-    {
-        //입구에서 출구바라보고 계단왼쪽난간
-        float xPos, yPos, zPos;
-        float height = 1000;
-        Structure st;
-
-        st.type = fence;
-        xPos = 4276.01;
-        yPos = 1050;
-        zPos = 4900.77;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 100, 120));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-
-        //입구에서 출구바라보고 계단오른쪽난간
-        xPos = 4276.01;
-        yPos = 1050;
-        zPos = 4365;
-        st.center = (XMFLOAT3(xPos, yPos, zPos));
-        st.extend = (XMFLOAT3(40, 100, 120));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-    }
-
-    //중앙방 출구 후 방 계단난간
-    {
-        Structure st;
-
-        st.type = fence;
-
-        st.center = (XMFLOAT3(3550, 1050, 1564));
-        st.extend = (XMFLOAT3(40, 100, 200));
-        st.OOBB = BoundingOrientedBox(st.center, st.extend, XMFLOAT4(0, 0, 0, 1));
-        structures_.push_back(st);
-    }
-
-    BoundingOrientedBox LAVA;
-    LAVA.Center = {665.265, 1260, 3328.36};
-    LAVA.Extents = {800, 1.f, 800};
-    lavaZones_.emplace_back(LAVA);
-
-    ZONE zone;
-    zone.isClear = false;
-    //시작방
-    zone.monsterID = {3, 4, 10, 11};
-    zones_.push_back(zone);
-    //중앙방
-    zone.monsterID = {0, 1, 5, 6, 7, 12, 13, 14};
-    zones_.push_back(zone);
-    zone.monsterID = {2, 15, 16};
-    zones_.push_back(zone);
-    //안개방?
-    zone.monsterID = {8};
-    zones_.push_back(zone);
-    //보스방
-    zone.monsterID = {9};
-    zones_.push_back(zone);
-
-    isRunning = true;
+float GameMgr::StaticHitDistance(const Vector3 &origin, const Vector3 &direction, float max_distance) const
+{
+    float nearest = FLT_MAX;
+    const mapdata::Vec3 o = ToVec3(origin), d = ToVec3(direction);
+    float t;
+    if (world_->height.Raycast(o, d, (std::min)(max_distance, 10000.f), &t))
+        nearest = t;
+    for (const auto &b : world_->wallBoxes) // 난간은 총알이 통과
+        if (mapdata::physics::RayAabb(o, d, b, &t) && t < nearest)
+            nearest = t;
+    return nearest;
 }
 
 void GameMgr::Update()
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    UpdateLocked();
+}
+
+namespace
+{
+double MsSince(chrono::steady_clock::time_point &from)
+{
+    const auto now = chrono::steady_clock::now();
+    const double ms = chrono::duration<double, std::milli>(now - from).count();
+    from = now;
+    return ms;
+}
+} // namespace
+
+void GameMgr::UpdateLocked(TickPhases *phases)
+{
+    auto mark = chrono::steady_clock::now();
+    const mapdata::PhysicsConfig &physics = world_->data.physics;
+    const auto now = chrono::system_clock::now();
+    // 지난 Update 이후 흐른 시간 (중력용). 너무 길면 한 번에 멀리 떨어지지 않게 제한
+    const float dt = (std::min)((std::max)(SecondsBetween(currentUpdateTime, now), 0.f), 0.1f);
+    updateSeconds_ = dt; // TracePlayer 의 이동량에 사용 (몬스터, 투사체, 낙석 속도는 모두 초당)
+
     for (int n_id = 0; n_id < MAX_NUM_OBJECT; ++n_id)
     {
         switch (npc_[n_id].state)
         {
         case NoneState:
-            for (auto &p : arr_player)
+        {
+            // 지금 구역의 몬스터만 깨어난다 (플레이어마다가 아니라 몬스터마다 한 번만 확인)
+            const auto &zone_mobs = zones_.at(currentZoneLevel_).monsterID;
+            if (find(zone_mobs.begin(), zone_mobs.end(), n_id) == zone_mobs.end())
+                break;
+            for (Player &p : RoomPlayers())
             {
-                if (find(zones_.at(currentZoneLevel_).monsterID.begin(), zones_.at(currentZoneLevel_).monsterID.end(),
-                         n_id) == zones_.at(currentZoneLevel_).monsterID.end())
-                    continue;
                 if (p.status.hp <= 0)
                     continue;
                 if (Vector3::Distance(npc_[n_id].CurPos, p.CurPos) < npc_[n_id].sight)
@@ -696,6 +610,7 @@ void GameMgr::Update()
                 }
             }
             break;
+        }
         case Hit:
             TracePlayer(n_id);
             break;
@@ -719,13 +634,11 @@ void GameMgr::Update()
             break;
         }
 
-        //gravity
-        if (npc_[n_id].CurPos.y > mapData->GetHeight(npc_[n_id].CurPos.x, npc_[n_id].CurPos.z) * mapData->GetScale().y +
-            80)
-            npc_[n_id].CurPos.y -= 5;
-        else
-            npc_[n_id].CurPos.y = mapData->GetHeight(npc_[n_id].CurPos.x, npc_[n_id].CurPos.z) * mapData->GetScale().y +
-                80;
+        // 중력 (시간 기반). 오르막은 바로 올라선다.
+        mapdata::physics::ApplyGravity(npc_[n_id].CurPos.y, npc_[n_id].fallSpeed,
+                                       world_->GroundY(npc_[n_id].CurPos.x, npc_[n_id].CurPos.z,
+                                                       physics.npcHeightOffset),
+                                       dt, physics.gravity, physics.maxFallSpeed);
 
 
         if (npc_[n_id].CurPos != npc_[n_id].PrevPos)
@@ -735,52 +648,29 @@ void GameMgr::Update()
             npc_[n_id].Lookvec = Lookvec.normalized();
         }
 
-        XMFLOAT4X4 danwi
-            (
-                0, 0, 0, 0,
-                0, 0, 0, 0,
-                0, 0, 0, 0,
-                npc_[n_id].CurPos.x, npc_[n_id].CurPos.y, npc_[n_id].CurPos.z, 1
-                );
-
-
-        npc_[n_id].OOBB.Transform(npc_[n_id].OOBB, XMLoadFloat4x4(&danwi));
-
-        switch (npc_[n_id].mob)
-        {
-        case MAGMA:
-            npc_[n_id].OOBB.Extents = {OBB_SCALE_Magmaa_X, OBB_SCALE_Magmaa_Y, OBB_SCALE_Magmaa_Z};
-            break;
-        case GOLEM:
-            npc_[n_id].OOBB.Extents = {OBB_SCALE_Golem_X, OBB_SCALE_Golem_Y, OBB_SCALE_Golem_Z};
-            break;
-        case OGRE:
-            npc_[n_id].OOBB.Extents = {OBB_SCALE_Orge_X, OBB_SCALE_Orge_Y, OBB_SCALE_Orge_Z};
-            break;
-        }
+        npc_[n_id].OOBB = BoundingOrientedBox(npc_[n_id].CurPos, NpcHalfExtents(npc_[n_id].mob), XMFLOAT4(0, 0, 0, 1));
 
         // init lookvec
         if (npc_[n_id].Lookvec.x == 0.f && npc_[n_id].Lookvec.y == 0.f && npc_[n_id].Lookvec.z == 0.f)
             npc_[n_id].Lookvec = {1, 0, 0};
 
-
-        CheckNPCCollision(n_id);
-
         npc_[n_id].PrevPos = npc_[n_id].CurPos;
     }
+    if (phases)
+        phases->monsters += MsSince(mark);
 
     for (auto &ra : rangeAttacks_)
     {
         if (!ra.activeEnable)
             continue;
-        ra.pos = ra.pos + ra.look * ra.speed;
+        ra.pos = ra.pos + ra.look * (ra.speed * dt);
         ra.OOBB.Center = ra.pos;
         if (chrono::system_clock::now() - ra.liveTime > chrono::seconds(3))
         {
             ra.activeEnable = false;
             continue;
         }
-        for (auto &p : arr_player)
+        for (Player &p : RoomPlayers())
         {
             if (ra.OOBB.Intersects(p.OOBB))
             {
@@ -788,30 +678,30 @@ void GameMgr::Update()
                     arr_player[p.id].status.hp = Mathf::Max(arr_player[p.id].status.hp - 10, 0);
                 ra.activeEnable = false;
 
-                cout << "range Attack" << endl;
                 break;
             }
         }
-        for (auto &p : structures_)
+        // 벽이나 지형에 닿으면 사라짐 (난간은 통과)
+        const mapdata::Vec3 ra_half{ra.OOBB.Extents.x, ra.OOBB.Extents.y, ra.OOBB.Extents.z};
+        if (ra.pos.y < world_->height.HeightAt(ra.pos.x, ra.pos.z))
+            ra.activeEnable = false;
+        for (const auto &b : world_->wallBoxes)
         {
-            if (ra.OOBB.Intersects(p.OOBB))
-            {
-                if (p.type == wall)
-                {
-                    ra.activeEnable = false;
-                    break;
-                }
-            }
+            if (!ra.activeEnable)
+                break;
+            if (mapdata::physics::Overlaps(ToVec3(ra.pos), ra_half, b))
+                ra.activeEnable = false;
         }
 
     }
-    if (currentZoneLevel_ == 4 && chrono::system_clock::now() - lastStoneAttackTime_ > chrono::milliseconds(500))
+    const mapdata::StoneRain &rain = world_->data.stoneRain;
+    if (currentZoneLevel_ == rain.zone && now - lastStoneAttackTime_ > chrono::milliseconds(rain.intervalMs))
     {
         for (auto &st : stoneAttacks_)
         {
             if (!st.activeEnable)
             {
-                st.pos = Vector3(Mathf::RandF(1250.f, 4800.f), 1800, Mathf::RandF(200.f, 900.f));
+                st.pos = Vector3(Mathf::RandF(rain.min.x, rain.max.x), rain.spawnY, Mathf::RandF(rain.min.z, rain.max.z));
                 st.OOBB.Center = st.pos;
                 st.activeEnable = true;
                 st.liveTime = chrono::system_clock::now();
@@ -825,14 +715,16 @@ void GameMgr::Update()
     {
         if (!st.activeEnable)
             continue;
-        st.pos.y -= st.speed;
+        st.pos.y -= st.speed * dt;
         st.OOBB.Center = st.pos;
-        if (chrono::system_clock::now() - st.liveTime > chrono::seconds(4))
+        // 4초가 지나거나 땅에 닿으면 사라짐
+        if (chrono::system_clock::now() - st.liveTime > chrono::seconds(4) ||
+            st.pos.y - st.OOBB.Extents.y <= world_->height.HeightAt(st.pos.x, st.pos.z))
         {
             st.activeEnable = false;
             continue;
         }
-        for (auto &p : arr_player)
+        for (Player &p : RoomPlayers())
         {
             if (st.OOBB.Intersects(p.OOBB))
             {
@@ -857,31 +749,83 @@ void GameMgr::Update()
     }
 
     currentUpdateTime = chrono::system_clock::now();
+    if (phases)
+        phases->projectiles += MsSince(mark);
 }
 
 
 void GameMgr::TracePlayer(int n_id)
 {
-    int p_id = npc_[n_id].destPl;
-    if (arr_player[p_id].status.hp <= 0)
+    NPC &npc = npc_[n_id];
+    int p_id = npc.destPl;
+    if (!IsActivePlayer(p_id) || arr_player[p_id].status.hp <= 0)
     {
-        npc_[n_id].state = NoneState;
+        npc.state = NoneState;
+        npc.path.clear();
         return;
     }
     Vector3 player_pos = arr_player[p_id].CurPos;
     player_pos.y -= 20;
-    float dis = Vector3::Distance(npc_[n_id].CurPos, player_pos);
-    float speed = npc_[n_id].speed;
+    float dis = Vector3::Distance(npc.CurPos, player_pos);
+    float speed = npc.speed * updateSeconds_; // 이번 Update 동안 움직일 거리
     if (isSlowed_)
         speed *= 0.5;
 
-    if (npc_[n_id].attackRange < dis)
-        npc_[n_id].CurPos = Vector3::MoveTowards(npc_[n_id].CurPos, player_pos, speed);
+    // 사거리 안이고 벽이나 닫힌 문에 가리지 않을 때만 공격한다 (벽 너머로 쏘지 않게)
+    if (dis <= npc.attackRange && HasLineOfSight(npc.CurPos, arr_player[p_id].CurPos))
+    {
+        npc.state = Attacking;
+        npc.isAttack = true;
+        npc.time_last_attack = chrono::system_clock::now();
+        npc.path.clear();
+        return;
+    }
+
+    // 어디로 갈지: 직선으로 갈 수 있으면 플레이어에게 바로, 아니면 A* 경로의 다음 지점으로
+    const mapdata::NavGrid &nav = SharedNav(npc.mob);
+    const std::vector<const mapdata::Aabb *> objects = CollectObjectBlockers();
+    const mapdata::Vec3 from = ToVec3(npc.CurPos), target = ToVec3(player_pos);
+    mapdata::Vec3 waypoint = target;
+    if (nav.LineClear(from, target, objects))
+    {
+        npc.path.clear();
+    }
     else
     {
-        npc_[n_id].state = Attacking;
-        npc_[n_id].isAttack = true;
-        npc_[n_id].time_last_attack = chrono::system_clock::now();
+        const auto now = chrono::system_clock::now();
+        if (now >= npc.nextRepath) // 경로는 0.5초마다 다시 찾는다 (플레이어가 움직이므로)
+        {
+            if (!nav.FindPath(from, target, objects, npc.path))
+                npc.path.clear(); // 갈 길이 없음 (닫힌 문 너머 등): 제자리에서 기다린다
+            npc.pathIndex = 0;
+            npc.nextRepath = now + chrono::milliseconds(500);
+        }
+        // 도착한 지점은 건너뛴다
+        while (npc.pathIndex < npc.path.size())
+        {
+            const mapdata::Vec3 &p = npc.path[npc.pathIndex];
+            const float dx = p.x - from.x, dz = p.z - from.z;
+            if (dx * dx + dz * dz > 5.f * 5.f)
+                break;
+            ++npc.pathIndex;
+        }
+        if (npc.pathIndex >= npc.path.size())
+            return;
+        waypoint = npc.path[npc.pathIndex];
+    }
+
+    // 수평으로만 다가가고 (높이는 중력과 지형이 정함), 벽 / 난간 / 닫힌 문에 막히면 따라 미끄러진다
+    const float dx = waypoint.x - npc.CurPos.x, dz = waypoint.z - npc.CurPos.z;
+    const float horizontal = sqrtf(dx * dx + dz * dz);
+    if (horizontal > 0.001f)
+    {
+        const float step = (std::min)(speed, horizontal);
+        const XMFLOAT3 half = NpcHalfExtents(npc.mob);
+        const mapdata::Vec3 moved =
+            mapdata::physics::MoveAndSlide(from, mapdata::Vec3{half.x, half.y, half.z}, dx / horizontal * step,
+                                           dz / horizontal * step, CollectBlockers());
+        npc.CurPos.x = moved.x;
+        npc.CurPos.z = moved.z;
     }
 }
 
@@ -889,6 +833,13 @@ void GameMgr::TracePlayer(int n_id)
 void GameMgr::AttackPlayer(int n_id)
 {
     int p_id = npc_[n_id].destPl;
+    if (!IsActivePlayer(p_id)) // 대상이 게임에서 나감
+    {
+        npc_[n_id].state = NoneState;
+        npc_[n_id].isAttack = false;
+        npc_[n_id].attackPacketEnable = false;
+        return;
+    }
 
     if (0 < arr_player[p_id].status.hp && chrono::system_clock::now() - npc_[n_id].time_last_attack >
         chrono::milliseconds(npc_[n_id].coolTime) && npc_[n_id].isAttack)
@@ -914,7 +865,7 @@ void GameMgr::AttackPlayer(int n_id)
                     world._42 = p.pos.y;
                     world._43 = p.pos.z;
                     p.OOBB.Transform(p.OOBB, XMLoadFloat4x4(&world));
-                    p.speed = 25;
+                    p.speed = 1500; // 초당 (예전 틱당 25)
                     p.look = (arr_player[p_id].CurPos - npc_[n_id].CurPos).normalized();
                     p.activeEnable = true;
                     p.liveTime = chrono::system_clock::now();
@@ -924,7 +875,7 @@ void GameMgr::AttackPlayer(int n_id)
         }
         else
         {
-            for (auto &p : arr_player)
+            for (Player &p : RoomPlayers())
             {
                 if (npc_[n_id].CurPos.x - 400 < p.CurPos.x && npc_[n_id].CurPos.x + 400 > p.CurPos.x
                     && npc_[n_id].CurPos.z - 400 < p.CurPos.z && npc_[n_id].CurPos.z + 400 > p.CurPos.z)
@@ -967,6 +918,8 @@ void GameMgr::CheckPlayerDead(const int p_id)
         arr_player[p_id].timeDead = chrono::system_clock::now();
         arr_player[p_id].state = Dead;
         arr_player[p_id].CurPos = arr_player[p_id].InitPos;
+        arr_player[p_id].fallSpeed = 0.f;
+        arr_player[p_id].lavaDamage = 0.f;
         arr_player[p_id].m_slock.unlock();
     }
 
@@ -979,30 +932,7 @@ void GameMgr::CheckPlayerDead(const int p_id)
         const int hp = arr_player[p_id].status.maxhp;
         arr_player[p_id].status = ps;
         arr_player[p_id].status.maxhp = arr_player[p_id].status.hp = Mathf::Min(hp, 100);
-        switch (arr_player[p_id].wp_type)
-        {
-        case WeaponRifle:
-            arr_player[p_id].status.attackSpeed = 0.15f;
-            arr_player[p_id].status.maxAmmo = 30;
-            arr_player[p_id].status.ammo = 30;
-            arr_player[p_id].status.attackDamage = 7.f;
-            break;
-        case WeaponShotgun:
-            arr_player[p_id].status.attackSpeed = 0.5f;
-            arr_player[p_id].status.maxAmmo = 7;
-            arr_player[p_id].status.ammo = 7;
-            arr_player[p_id].status.attackDamage = 5.f;
-            break;
-        case WeaponSniper:
-            arr_player[p_id].status.attackSpeed = 1.0f;
-            arr_player[p_id].status.maxAmmo = 5;
-            arr_player[p_id].status.ammo = 5;
-            arr_player[p_id].status.attackDamage = 50.f;
-            break;
-        default:
-            cout << "type error" << endl;
-            break;
-        }
+        ApplyWeaponStats(arr_player[p_id]);
         arr_player[p_id].activeItem = ItemEmpty;
         arr_player[p_id].state = NoneState;
         arr_player[p_id].m_slock.unlock();
@@ -1015,7 +945,41 @@ void GameMgr::ProcessKeyInput(cs_ingame_packet cspacket)
 
 void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
 {
+    std::lock_guard<std::mutex> room_lock(roomLock_);
     const cs_ingame_packet *cs_packet = reinterpret_cast<cs_ingame_packet *>(p_buf);
+
+    // 이 입력으로 생긴 일회성 결과(맞은 곳, 얻은 아이템)는 함수를 나갈 때 방 전체에 보낼 패킷으로 쌓는다.
+    // 예전에는 입력에 대한 응답 스냅샷에만 실려서, 쏜 사람만 그 한 번 볼 수 있었다.
+    struct QueueEventsOnExit
+    {
+        GameMgr *game;
+        int p_id;
+        ~QueueEventsOnExit()
+        {
+            const int slot = game->SlotOf(p_id);
+            if (slot < 0)
+                return;
+            const Player &pl = arr_player[p_id];
+            bool shot = false;
+            for (const auto &bullet : pl.bullet)
+                shot = shot || bullet.isInUse;
+            if (shot)
+            {
+                sc_shot_packet packet = gamestate::Zeroed<sc_shot_packet>();
+                packet.size = sizeof(packet);
+                packet.type = SC_SHOT_PACKET;
+                packet.playerIndex = slot;
+                memcpy(packet.bullet, pl.bullet, sizeof(packet.bullet));
+                game->Queue(-1, packet);
+            }
+            if (pl.currentItem != ItemEmpty)
+            {
+                sc_item_packet packet{sizeof(sc_item_packet), SC_ITEM_PACKET, slot, pl.currentItem};
+                game->Queue(-1, packet);
+            }
+        }
+    } queue_events{this, p_id};
+    arr_player[p_id].lastInputSeq = cs_packet->inputSeq; // 이 입력이 반영된 스냅샷에서 클라이언트가 지연을 잰다
 
     for (int i = 0; i < 5; ++i)
     {
@@ -1025,73 +989,96 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
     arr_player[p_id].currentItem = ItemEmpty;
 
 
-    if (arr_player[p_id].state != Dead)
+    Player &pl = arr_player[p_id];
+    const mapdata::PhysicsConfig &physics = world_->data.physics;
+
+    // 지난 입력 이후 흐른 시간 (이동, 중력, 용암 피해). 첫 패킷이나 오래 끊겼다 온 경우는 제한
+    const auto now = chrono::system_clock::now();
+    const float dt = (std::min)((std::max)(SecondsBetween(pl.lastMoveTime, now), 0.f), 0.1f);
+    pl.lastMoveTime = now;
+
+    // 방향 검증: 이동 방향은 수평 길이 1, 조준 방향은 길이 1. 쓸 수 없는 값(NaN 등)이면
+    // 이동하지 않고 조준은 이전 값을 유지한다. 조준은 이번 패킷의 사격 / 상호작용에 바로 쓴다.
+    Vector3 look;
+    const bool look_ok = ToFlatUnit(cs_packet->lookDirection, &look);
+    if (look_ok)
+        pl.pl_look = look;
+    Vector3 aim;
+    if (ToUnit(cs_packet->cameraLook, &aim))
+        pl.cam_look = aim;
+
+    // 사격 여유분: 무기의 공격 간격(attackSpeed 초)마다 1 발씩 쌓이고 최대 kMaxShotBudget
+    pl.shotBudget = (std::min)(pl.shotBudget + dt / (std::max)(pl.status.attackSpeed, 0.05f), kMaxShotBudget);
+
+    if (pl.state != Dead)
     {
-        if (cs_packet->input.Key_W == true)
+        // 이동량 = 초당 속도 x 지난 입력 이후 시간. 클라이언트가 입력을 30Hz 로 보내든 60Hz 로 보내든
+        // 같은 시간 동안 같은 거리를 간다. 바라보는 방향 기준으로 앞뒤 / 좌우
+        const float speed = look_ok ? pl.status.speed * dt : 0.f;
+        float dx = 0.f, dz = 0.f;
+        if (cs_packet->input.Key_W)
         {
-            arr_player[p_id].state = Moving;
-            arr_player[p_id].CurPos.z = arr_player[p_id].CurPos.z + cs_packet->lookDirection.z * arr_player[p_id].status
-                .speed;
-            arr_player[p_id].CurPos.x = arr_player[p_id].CurPos.x + cs_packet->lookDirection.x * arr_player[p_id].status
-                .speed;
+            dx += look.x * speed;
+            dz += look.z * speed;
         }
-        if (cs_packet->input.Key_S == true)
+        if (cs_packet->input.Key_S)
         {
-            arr_player[p_id].state = Moving;
-            arr_player[p_id].CurPos.z = arr_player[p_id].CurPos.z - cs_packet->lookDirection.z * arr_player[p_id].status
-                .speed;
-            arr_player[p_id].CurPos.x = arr_player[p_id].CurPos.x - cs_packet->lookDirection.x * arr_player[p_id].status
-                .speed;
+            dx -= look.x * speed;
+            dz -= look.z * speed;
         }
-        if (cs_packet->input.Key_A == true)
+        if (cs_packet->input.Key_A)
         {
-            arr_player[p_id].state = Moving;
-            arr_player[p_id].CurPos.z = arr_player[p_id].CurPos.z + cs_packet->lookDirection.x * arr_player[p_id].status
-                .speed;
-            arr_player[p_id].CurPos.x = arr_player[p_id].CurPos.x - cs_packet->lookDirection.z * arr_player[p_id].status
-                .speed;
+            dx -= look.z * speed;
+            dz += look.x * speed;
         }
-        if (cs_packet->input.Key_D == true)
+        if (cs_packet->input.Key_D)
         {
-            arr_player[p_id].state = Moving;
-            arr_player[p_id].CurPos.z = arr_player[p_id].CurPos.z - cs_packet->lookDirection.x * arr_player[p_id].status
-                .speed;
-            arr_player[p_id].CurPos.x = arr_player[p_id].CurPos.x + cs_packet->lookDirection.z * arr_player[p_id].status
-                .speed;
+            dx += look.z * speed;
+            dz -= look.x * speed;
         }
-        if (!(cs_packet->input.Key_W || cs_packet->input.Key_S || cs_packet->input.Key_A || cs_packet->input.Key_D))
-            arr_player[p_id].state =
-                NoneState;
+        const bool moving = cs_packet->input.Key_W || cs_packet->input.Key_S || cs_packet->input.Key_A ||
+                            cs_packet->input.Key_D;
+        pl.state = moving ? Moving : NoneState;
+
+        if (dx != 0.f || dz != 0.f)
+        {
+            // 벽 / 난간 / 닫힌 문 / 상자에 막히면 그 방향만 막고 벽을 따라 미끄러진다
+            const mapdata::Vec3 moved = mapdata::physics::MoveAndSlide(ToVec3(pl.CurPos), physics.playerHalfExtents,
+                                                                       dx, dz, CollectBlockers());
+            pl.CurPos.x = moved.x;
+            pl.CurPos.z = moved.z;
+        }
+
         if (cs_packet->input.Key_Q == true)
         {
-            if (arr_player[p_id].activeItem == ItemMaxHpUp)
+            if (pl.activeItem == ItemMaxHpUp)
             {
-                arr_player[p_id].status.hp = Mathf::Min(arr_player[p_id].status.hp + 20, arr_player[p_id].status.maxhp);
+                pl.status.hp = Mathf::Min(pl.status.hp + 20, pl.status.maxhp);
             }
-            else if (arr_player[p_id].activeItem == ItemMonsterSlow)
+            else if (pl.activeItem == ItemMonsterSlow)
             {
                 isSlowed_ = true;
                 slowEffectEndTime = chrono::system_clock::now();
             }
-            arr_player[p_id].activeItem = ItemEmpty;
+            pl.activeItem = ItemEmpty;
         }
-        if (cs_packet->input.Key_B == true)
+
+        // 디버그 순간이동 (B, N): 위치와 구역은 맵 파일의 debugWarps. 서버를 --cheats 로 띄웠을 때만
+        for (const auto &warp : world_->data.warps)
         {
-            arr_player[p_id].CurPos = Vector3(487, 0, 589);
-            arr_player[p_id].CurPos.y = mapData->GetHeight(arr_player[p_id].CurPos.x, arr_player[p_id].CurPos.z) *
-                mapData->GetScale().y + 100;
-            currentZoneLevel_ = 4;
+            const bool pressed = cheatsEnabled && ((warp.key == "B" && cs_packet->input.Key_B) ||
+                                                   (warp.key == "N" && cs_packet->input.Key_N));
+            if (!pressed)
+                continue;
+            pl.CurPos = Vector3(warp.position.x,
+                                world_->GroundY(warp.position.x, warp.position.z, physics.playerHeightOffset),
+                                warp.position.z);
+            pl.fallSpeed = 0.f;
+            currentZoneLevel_ = warp.zone;
         }
-        if (cs_packet->input.Key_N == true)
+        if (cheatsEnabled && cs_packet->input.Key_M == true)
         {
-            arr_player[p_id].CurPos = Vector3(557.519, 0, 1202.554);
-            arr_player[p_id].CurPos.y = mapData->GetHeight(arr_player[p_id].CurPos.x, arr_player[p_id].CurPos.z) *
-                mapData->GetScale().y + 100;
-            currentZoneLevel_ = 3;
-        }
-        if (cs_packet->input.Key_M == true)
-        {
-            arr_player[p_id].status.attackDamage = 500;
+            pl.status.attackDamage = 500;
         }
     }
     if (cs_packet->input.Key_E == true)
@@ -1108,23 +1095,43 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
         }
     }
 
-    //아이템 처리
-    if (cs_packet->item.doSend)
+    //아이템 처리: 클라이언트가 고른 상자 / 아이템 번호를 검증한다.
+    // (예전에는 검사 없이 interactions_[chestId].item.at(itemId) 를 불러서, 문처럼 아이템이 없는 슬롯을
+    //  보내면 예외가 워커 스레드를 빠져나가 서버가 종료됐다)
+    if (cs_packet->item.doSend && pl.state != Dead)
     {
         const int chest_id = cs_packet->item.chestId;
         const int item_id = cs_packet->item.itemId;
-        if (!interactions_[chest_id].item.at(item_id).getEnable)
+        bool valid = chest_id >= 0 && chest_id < static_cast<int>(interactions_.size());
+        if (valid)
         {
-            arr_player[p_id].pl_items.find(interactions_[chest_id].item.at(item_id).item)->second += 1;
-            interactions_[chest_id].item.at(item_id).getEnable = true;
-            SetItem(p_id, interactions_[chest_id].item.at(item_id).item);
+            const INTERACTION &chest = interactions_[chest_id];
+            const float dx = chest.Pos.x - pl.CurPos.x, dz = chest.Pos.z - pl.CurPos.z;
+            valid = chest.objectName == CHEST && chest.interactEnable // 열린 상자만
+                    && item_id >= 0 && item_id < static_cast<int>(chest.item.size()) &&
+                    dx * dx + dz * dz <= kLootRange * kLootRange; // 가까이 있을 때만
+        }
+        if (!valid)
+            LOG_WARN("player %d: rejected item pickup (chest %d, item %d)", p_id, chest_id, item_id);
+        else
+        {
+            item_status &item = interactions_[chest_id].item[item_id];
+            auto owned = pl.pl_items.find(item.item);
+            if (!item.getEnable && owned != pl.pl_items.end())
+            {
+                owned->second += 1;
+                item.getEnable = true;
+                SetItem(p_id, item.item);
+            }
         }
     }
 
+    // 사격: 탄약, 재장전에 더해 무기 공격 간격을 서버에서 확인한다 (연사 속도 조작 방지)
     if (cs_packet->type == CS_SHOOT_PACKET && arr_player[p_id].state != Dead)
     {
-        if (arr_player[p_id].status.ammo > 0 && !arr_player[p_id].reloadEnable)
+        if (arr_player[p_id].status.ammo > 0 && !arr_player[p_id].reloadEnable && pl.shotBudget >= 1.f)
         {
+            pl.shotBudget -= 1.f;
             arr_player[p_id].state = Attacking;
             arr_player[p_id].status.ammo--;
             if (arr_player[p_id].wp_type == WeaponShotgun)
@@ -1148,139 +1155,31 @@ void GameMgr::ProcessPacket(int p_id, unsigned char *p_buf)
         arr_player[p_id].status.ammo = arr_player[p_id].status.maxAmmo;
         arr_player[p_id].reloadEnable = false;
     }
-    // gravity
-    if (arr_player[p_id].CurPos.y > mapData->GetHeight(arr_player[p_id].CurPos.x, arr_player[p_id].CurPos.z) * mapData->
-        GetScale().y + 100
-        && arr_player[p_id].status.hp >= 0) // ���� �߻�
-        arr_player[p_id].CurPos.y -= 7;
+    // 중력 (시간 기반). 오르막과 계단은 바로 올라선다.
+    mapdata::physics::ApplyGravity(pl.CurPos.y, pl.fallSpeed,
+                                   world_->GroundY(pl.CurPos.x, pl.CurPos.z, physics.playerHeightOffset), dt,
+                                   physics.gravity, physics.maxFallSpeed);
+
+    // 용암: 용암 영역에서 지형이 용암 표면보다 낮은 곳에 서 있으면 초당 피해
+    const float lava_dps = world_->LavaDamagePerSecond(pl.CurPos.x, pl.CurPos.z);
+    if (lava_dps > 0.f && pl.state != Dead && pl.status.hp > 0)
+    {
+        pl.lavaDamage += lava_dps * dt;
+        const int damage = static_cast<int>(pl.lavaDamage);
+        pl.lavaDamage -= static_cast<float>(damage);
+        pl.status.hp = Mathf::Max(pl.status.hp - damage, 0);
+    }
     else
-        arr_player[p_id].CurPos.y = mapData->GetHeight(arr_player[p_id].CurPos.x, arr_player[p_id].CurPos.z) * mapData->
-            GetScale().y + 100;
+        pl.lavaDamage = 0.f;
 
-    arr_player[p_id].pl_look = cs_packet->lookDirection;
-    arr_player[p_id].cam_look = cs_packet->cameraLook;
+    pl.OOBB = BoundingOrientedBox(pl.CurPos, XMFLOAT3(OBB_SCALE_PLAYER_X, OBB_SCALE_PLAYER_Y, OBB_SCALE_PLAYER_Z),
+                                  XMFLOAT4(0, 0, 0, 1));
 
-    XMFLOAT4X4 danwi
-        (
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            arr_player[p_id].CurPos.x, arr_player[p_id].CurPos.y, arr_player[p_id].CurPos.z, 1
-            );
-
-    arr_player[p_id].OOBB.Transform(arr_player[p_id].OOBB, XMLoadFloat4x4(&danwi));
-    arr_player[p_id].OOBB.Extents.x = OBB_SCALE_PLAYER_X;
-    arr_player[p_id].OOBB.Extents.y = OBB_SCALE_PLAYER_Y;
-    arr_player[p_id].OOBB.Extents.z = OBB_SCALE_PLAYER_Z;
-
-    CheckPlayerCollision(p_id);
     CheckPlayerDead(p_id);
 
     arr_player[p_id].PrevPos = arr_player[p_id].CurPos;
 }
 
-
-void GameMgr::CheckPlayerCollision(const int id) const
-{
-    for (int i = 0; i < structures_.size(); ++i)
-    {
-        const ContainmentType contain_type = arr_player[id].OOBB.Contains(structures_[i].OOBB);
-
-        switch (contain_type)
-        {
-        case DISJOINT:
-            break;
-        case INTERSECTS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            break;
-        case CONTAINS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            break;
-
-        default:
-            break;
-        }
-    }
-
-    for (auto &p : interactions_)
-    {
-        if (p.objectName == DOOR && p.interactEnable == true)
-            continue;
-        const ContainmentType contain_type = arr_player[id].OOBB.Contains(p.OOBB);
-        switch (contain_type)
-        {
-        case DISJOINT:
-            break;
-        case INTERSECTS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            break;
-        case CONTAINS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            break;
-        default:
-            break;
-        }
-    }
-
-    for (int i = 0; i < lavaZones_.size(); ++i)
-    {
-        const ContainmentType contain_type = lavaZones_[i].Contains(arr_player[id].OOBB);
-
-        switch (contain_type)
-        {
-        case DISJOINT:
-            break;
-        case INTERSECTS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            if (arr_player[id].status.hp > 0)
-                arr_player[id].status.hp -= 1;
-            break;
-        case CONTAINS:
-            arr_player[id].CurPos = arr_player[id].PrevPos;
-            if (arr_player[id].status.hp > 0)
-                arr_player[id].status.hp -= 1;
-            break;
-
-        default:
-            break;
-        }
-    }
-
-}
-
-void GameMgr::CheckNPCCollision(int id)
-
-{
-    for (int i = 0; i < structures_.size(); ++i)
-    {
-        const ContainmentType contain_type = npc_[id].OOBB.Contains(structures_[i].OOBB);
-
-        switch (contain_type)
-        {
-        case DISJOINT:
-            break;
-        case INTERSECTS:
-        {
-            /*         npc[id].state = none;*/
-            npc_[id].CurPos = npc_[id].PrevPos;
-            Vector3 look_vec = npc_[id].InitPos - npc_[id].CurPos;
-            npc_[id].Lookvec = look_vec.normalized();
-            break;
-        }
-        case CONTAINS:
-        {
-            //npc[id].state = none;
-            npc_[id].CurPos = npc_[id].PrevPos;
-            Vector3 look_vec = npc_[id].InitPos - npc_[id].CurPos;
-            npc_[id].Lookvec = look_vec.normalized();
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
-}
 
 bool GameMgr::CollideObjectByRayIntersection(const BoundingOrientedBox &objectBoundingBox, const Vector3 &position,
                                              const Vector3 &direction, float *distance)
@@ -1292,47 +1191,51 @@ bool GameMgr::CollideObjectByRayIntersection(const BoundingOrientedBox &objectBo
 
 void GameMgr::PickInteractionObject(const int p_id)
 {
+    // 바라보는 방향 150 안의 가장 가까운 상자 / 문 / 레버
     bool isIntersected = false;
-    float hit_distance = 75.f, nearest_hit_distance = 150.f;
-    ObjectType object_type = NoneType;
-    int object_id = 0;
+    float hit_distance = 0.f, nearest_hit_distance = 150.f;
+    int object_id = -1;
     Vector3 camera_pos = arr_player[p_id].CurPos;
-
     camera_pos.y += 20;
-    Matrix4x4 collide_position = Matrix4x4::identity;
+    Vector3 look = arr_player[p_id].cam_look;
+    if (look == Vector3(0, 0, 0))
+        return;
+    look = look.normalized();
 
-
-    for (int i = 0; i < MAX_NUM_INTERACTION; ++i) // monster check
+    for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
     {
-        isIntersected = CollideObjectByRayIntersection(interactions_[i].OOBB, camera_pos, arr_player[p_id].cam_look,
-                                                       &hit_distance);
+        if (interactions_[i].objectName == MUD)
+            continue; // 미사용 슬롯
+        isIntersected = CollideObjectByRayIntersection(interactions_[i].OOBB, camera_pos, look, &hit_distance);
         if (isIntersected && (hit_distance < nearest_hit_distance))
         {
             nearest_hit_distance = hit_distance;
-            object_type = StaticType;
             object_id = i;
         }
     }
-    if (object_type == StaticType)
+    if (object_id < 0 || interactions_[object_id].interactEnable)
+        return;
+
+    // 열림 조건 (맵 파일의 objects[].unlockZone / requiresLever)
+    //  - unlockZone 구역의 몬스터가 모두 죽어야 하고, requiresLever 면 레버를 먼저 당겨야 한다
+    //  - 열리면 다음 구역(unlockZone + 1)으로 진행한다
+    const mapdata::MapObject &def = world_->data.objects[object_id];
+    bool isOpen = true;
+    if (def.unlockZone >= 0)
     {
-        if (interactions_[object_id].interactEnable == false)
-        {
-            bool isOpen = true;
-            if (interactions_[object_id].zoneNum != 99)
-            {
-                for (auto p : zones_.at(interactions_[object_id].zoneNum).monsterID)
-                {
-                    if (npc_[p].hp > 0)
-                        isOpen = false;
-                }
-                if (interactions_[object_id].zoneNum == 3 && !interactions_[12].interactEnable)
-                    isOpen = false;
-                if (isOpen)
-                    currentZoneLevel_ = ++interactions_[object_id].zoneNum;
-            }
-            interactions_[object_id].interactEnable = isOpen;
-        }
+        for (int m : zones_.at(def.unlockZone).monsterID)
+            if (npc_[m].hp > 0)
+                isOpen = false;
     }
+    if (def.requiresLever && !AllLeversPulled())
+        isOpen = false;
+
+    if (isOpen && def.unlockZone >= 0)
+    {
+        const int last_zone = static_cast<int>(zones_.size()) - 1;
+        currentZoneLevel_ = (std::max)(currentZoneLevel_, (std::min)(def.unlockZone + 1, last_zone));
+    }
+    interactions_[object_id].interactEnable = isOpen;
 }
 
 void GameMgr::FindCollideObject(int p_id)
@@ -1345,6 +1248,8 @@ void GameMgr::FindCollideObject(int p_id)
     int object_id = 0;
     if (arr_player[p_id].cam_look == Vector3(0, 0, 0))
         arr_player[p_id].cam_look = Vector3(0, 1, 0);
+    // 모든 판정(몬스터, 오브젝트, 벽, 지형)이 같은 거리 단위를 쓰도록 길이 1 로 맞춘다
+    arr_player[p_id].cam_look = arr_player[p_id].cam_look.normalized();
     arr_player[p_id].bullet[0].isInUse = true;
 
     Matrix4x4 collide_position = Matrix4x4::identity; // identity: 4x4 danwi
@@ -1376,17 +1281,14 @@ void GameMgr::FindCollideObject(int p_id)
         }
     }
 
-    for (int i = 0; i < structures_.size(); ++i)
+    // 벽과 지형 (난간은 통과)
     {
-        if (structures_[i].type == fence)
-            continue;
-        isIntersected = CollideObjectByRayIntersection(structures_[i].OOBB, camera_pos, arr_player[p_id].cam_look,
-                                                       &hit_distance);
-        if (isIntersected && (hit_distance < nearest_hit_distance))
+        const float static_hit = StaticHitDistance(camera_pos, arr_player[p_id].cam_look);
+        if (static_hit < nearest_hit_distance)
         {
-            nearest_hit_distance = hit_distance;
+            nearest_hit_distance = static_hit;
             object_type = StaticType;
-            object_id = i;
+            object_id = -1;
         }
     }
 
@@ -1425,7 +1327,8 @@ void GameMgr::FindCollideObject(int p_id)
             }
             if (npc_[object_id].destPl != p_id)
             {
-                if (Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
+                if (!IsActivePlayer(npc_[object_id].destPl) ||
+                    Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
                     npc_[object_id].CurPos, arr_player[npc_[object_id].destPl].CurPos))
                 {
                     npc_[object_id].destPl = p_id;
@@ -1446,6 +1349,12 @@ void GameMgr::FindCollideObject(int p_id)
                         damage = damage + damage * arr_player[p_id].status.bossDamage * 0.01;
                     npc_[object_id].hp -= damage;
                     npc_[object_id].hp = Mathf::Max(npc_[object_id].hp, 0);
+                }
+                // 맞은 몬스터는 감지 범위 밖이라도 쏜 플레이어를 쫓는다
+                if (0 < npc_[object_id].hp && npc_[object_id].state == NoneState)
+                {
+                    npc_[object_id].destPl = p_id;
+                    npc_[object_id].state = Hit;
                 }
 
                 if (npc_[object_id].hp == 0)
@@ -1521,16 +1430,14 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
             }
         }
 
-        for (int i = 0; i < structures_.size(); ++i)
+        // 벽과 지형 (난간은 통과)
         {
-            if (structures_[i].type == fence)
-                continue;
-            isIntersected = CollideObjectByRayIntersection(structures_[i].OOBB, camera_pos, camera_look, &hit_distance);
-            if (isIntersected && (hit_distance < nearest_hit_distance))
+            const float static_hit = StaticHitDistance(camera_pos, camera_look);
+            if (static_hit < nearest_hit_distance)
             {
-                nearest_hit_distance = hit_distance;
+                nearest_hit_distance = static_hit;
                 object_type = StaticType;
-                object_id = i;
+                object_id = -1;
             }
         }
 
@@ -1569,7 +1476,8 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
                 }
                 if (npc_[object_id].destPl != p_id)
                 {
-                    if (Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
+                    if (!IsActivePlayer(npc_[object_id].destPl) ||
+                        Vector3::Distance(npc_[object_id].CurPos, arr_player[p_id].CurPos) < Vector3::Distance(
                         npc_[object_id].CurPos, arr_player[npc_[object_id].destPl].CurPos))
                     {
                         npc_[object_id].destPl = p_id;
@@ -1590,6 +1498,12 @@ void GameMgr::FindCollideObjectShotGun(int p_id)
                             damage = damage + damage * arr_player[p_id].status.bossDamage * 0.01;
                         npc_[object_id].hp -= damage;
                         npc_[object_id].hp = Mathf::Max(npc_[object_id].hp, 0);
+                    }
+                    // 맞은 몬스터는 감지 범위 밖이라도 쏜 플레이어를 쫓는다
+                    if (0 < npc_[object_id].hp && npc_[object_id].state == NoneState)
+                    {
+                        npc_[object_id].destPl = p_id;
+                        npc_[object_id].state = Hit;
                     }
 
                     if (npc_[object_id].hp == 0)
@@ -1679,91 +1593,225 @@ void GameMgr::SetItem(const int id, const ITEM_TYPE item)
 
 Vector3 GameMgr::GetPositionToHeightMap(const float x, const float z, const float addy) const
 {
-    Vector3 pos;
-    pos.x = x;
-    pos.z = z;
-    pos.y = mapData->GetHeight(x, z) * mapData->GetScale().y + addy;
-    return pos;
+    return Vector3(x, world_->GroundY(x, z, addy), z);
 }
 
 
-sc_ingame_packet GameMgr::GetPacket(sc_ingame_packet packet) const
+// ---------------------------------------------------------------- 보낼 패킷
+
+int GameMgr::SlotOf(int globalId) const
 {
-    sc_ingame_packet sc_packet;
-    if (isEnding)
-    {
-        sc_packet.type = SC_GAME_TO_ENDING_PACKET;
-        chrono::duration<int> t = chrono::duration_cast<chrono::seconds>(endTime - startTime);
-        sc_packet.playTime = t.count();
-    }
-    else
-        sc_packet.type = SC_INGAME_PACKET;
-    sc_packet.size = sizeof(sc_ingame_packet);
-    sc_packet.playerId = 0;
-
-
     for (int i = 0; i < MAX_NUM_PLAYER; ++i)
+        if (playerActive_[i] && playerIds[i] == globalId)
+            return i;
+    return -1;
+}
+
+net_npc GameMgr::NetNpc(int n_id) const
+{
+    const NPC &npc = npc_[n_id];
+    net_npc n = gamestate::Zeroed<net_npc>();
+    n.id = static_cast<unsigned char>(n_id);
+    n.isAttack = npc.attackPacketEnable ? 1 : 0;
+    n.state = static_cast<unsigned char>(npc.state);
+    n.healthPoints = npc.hp;
+    n.position = npc.CurPos;
+    n.lookDirection = npc.Lookvec;
+    return n;
+}
+
+InteractionPacket GameMgr::ObjectState(int i) const
+{
+    const INTERACTION &o = interactions_[i];
+    InteractionPacket p = gamestate::Zeroed<InteractionPacket>();
+    p.id = static_cast<unsigned short>(i);
+    p.position = o.Pos;
+    p.lookDirection = o.Lookvec;
+    p.state = o.state;
+    p.isInteracting = o.interactEnable;
+    for (int k = 0; k < 4; ++k)
     {
-        const int id = playerIds[i];
-
-        sc_packet.players[i].position = arr_player[id].CurPos;
-        sc_packet.players[i].lookDirection = arr_player[id].pl_look;
-        sc_packet.players[i].cameraLook = arr_player[id].cam_look;
-        sc_packet.players[i].state = arr_player[id].state;
-        sc_packet.players[i].id = i;
-        sc_packet.players[i].zoneNumber = currentZoneLevel_;
-        sc_packet.players[i].status.healthPoints = arr_player[id].status.hp;
-        sc_packet.players[i].status.maxHealthPoints = arr_player[id].status.maxhp;
-        sc_packet.players[i].status.attackSpeed = arr_player[id].status.attackSpeed;
-        sc_packet.players[i].isReloading = arr_player[id].reloadEnable;
-        sc_packet.players[i].ammoCount = arr_player[id].status.ammo;
-        memset(sc_packet.players[i].bullet, NULL, sizeof(Bullet) * 5);
-        memcpy(sc_packet.players[i].bullet, arr_player[id].bullet, sizeof(Bullet) * 5);
-        sc_packet.players[i].currentItem = arr_player[id].currentItem;
+        if (k < static_cast<int>(o.item.size()))
+        {
+            p.items[k].itemType = o.item[k].item;
+            p.items[k].isAlive = !o.item[k].getEnable;
+        }
+        else
+        {
+            p.items[k].itemType = ItemEmpty;
+            p.items[k].isAlive = false;
+        }
     }
+    return p;
+}
 
-    for (int i = 0; i < MAX_NUM_OBJECT; ++i) // 오류 발생
+net_player GameMgr::NetPlayer(int slot) const
+{
+    net_player n = gamestate::Zeroed<net_player>();
+    if (!playerActive_[slot])
     {
-        sc_packet.npcs[i].id = i;
-        sc_packet.npcs[i].position = npc_[i].CurPos;
-        sc_packet.npcs[i].lookDirection = npc_[i].Lookvec;
-        sc_packet.npcs[i].healthPoints = npc_[i].hp;
-        sc_packet.npcs[i].isAttack = npc_[i].attackPacketEnable;
-        sc_packet.npcs[i].state = npc_[i].state;
+        // 게임에서 나간 플레이어: 나갈 때의 모습 (죽은 상태)
+        const player_packet &gone = departed_[slot];
+        n.position = gone.position;
+        n.lookDirection = gone.lookDirection;
+        n.cameraLook = gone.cameraLook;
+        n.maxHealthPoints = gone.status.maxHealthPoints;
+        n.attackSpeed = gone.status.attackSpeed;
+        n.state = Dead;
+        return n;
     }
+    const Player &pl = arr_player[playerIds[slot]];
+    n.position = pl.CurPos;
+    n.lookDirection = pl.pl_look;
+    n.cameraLook = pl.cam_look;
+    n.healthPoints = pl.status.hp;
+    n.maxHealthPoints = pl.status.maxhp;
+    n.attackSpeed = pl.status.attackSpeed;
+    n.state = pl.state;
+    n.ammoCount = pl.status.ammo;
+    n.isReloading = pl.reloadEnable ? 1 : 0;
+    n.lastInputSeq = pl.lastInputSeq;
+    return n;
+}
 
+void GameMgr::QueueGameStart()
+{
+    // 몬스터와 오브젝트의 처음 상태. 이후에는 바뀐 것만 보낸다.
+    sc_game_start_packet start = gamestate::Zeroed<sc_game_start_packet>();
+    start.size = sizeof(start);
+    start.type = SC_GAME_START_PACKET;
+    start.zoneNumber = currentZoneLevel_;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        lastNpcs_[i] = NetNpc(i);
+        NPCInfo &n = start.npcs[i];
+        n.id = static_cast<unsigned short>(i);
+        n.position = npc_[i].CurPos;
+        n.lookDirection = npc_[i].Lookvec;
+        n.healthPoints = npc_[i].hp;
+        n.isAttack = npc_[i].attackPacketEnable;
+        n.state = npc_[i].state;
+    }
     for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
     {
-        sc_packet.interactions[i].position = interactions_[i].Pos;
-        sc_packet.interactions[i].lookDirection = interactions_[i].Lookvec;
-        if (interactions_[i].item.size() != 0)
+        lastObjects_[i] = ObjectState(i);
+        start.interactions[i] = lastObjects_[i];
+    }
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+    {
+        start.playerIndex = slot; // 받는 사람마다 자기 번호
+        Queue(slot, start);
+    }
+}
+
+void GameMgr::QueueChangesAndSnapshot()
+{
+    if (endSent_)
+        return;
+    if (isEnding)
+    {
+        // 게임 끝: 한 번만 알리고 스냅샷을 멈춘다
+        sc_game_end_packet end{sizeof(sc_game_end_packet), SC_GAME_END_PACKET,
+                               static_cast<int>(chrono::duration_cast<chrono::seconds>(endTime - startTime).count())};
+        Queue(-1, end);
+        endSent_ = true;
+        return;
+    }
+
+    // 바뀐 오브젝트 (문 열림, 상자 열림, 아이템 획득): 하나씩 따로
+    for (int i = 0; i < MAX_NUM_INTERACTION; ++i)
+    {
+        const InteractionPacket now = ObjectState(i);
+        if (gamestate::SameBytes(now, lastObjects_[i]))
+            continue;
+        lastObjects_[i] = now;
+        sc_object_packet packet = gamestate::Zeroed<sc_object_packet>();
+        packet.size = sizeof(packet);
+        packet.type = SC_OBJECT_PACKET;
+        packet.id = i;
+        packet.object = now;
+        Queue(-1, packet);
+    }
+
+    // 스냅샷: 플레이어 전부, 바뀐 몬스터만, 날아가는 투사체만
+    sc_snapshot_header header = gamestate::Zeroed<sc_snapshot_header>();
+    header.tick = ++snapshotTick_;
+    header.zoneNumber = currentZoneLevel_;
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
+        header.players[slot] = NetPlayer(slot);
+
+    std::vector<net_npc> npcs;
+    for (int i = 0; i < MAX_NUM_OBJECT; ++i)
+    {
+        const net_npc now = NetNpc(i);
+        if (gamestate::SameBytes(now, lastNpcs_[i]))
+            continue;
+        lastNpcs_[i] = now;
+        npcs.push_back(now);
+    }
+    auto active = [](const vector<RangeAttack> &list, int limit) {
+        std::vector<net_projectile> out;
+        for (int i = 0; i < static_cast<int>(list.size()) && i < limit; ++i)
         {
-            sc_packet.interactions[i].items[0].itemType = interactions_[i].item.at(0).item;
-            sc_packet.interactions[i].items[0].isAlive = !interactions_[i].item.at(0).getEnable;
-            sc_packet.interactions[i].items[1].itemType = interactions_[i].item.at(1).item;
-            sc_packet.interactions[i].items[1].isAlive = !interactions_[i].item.at(1).getEnable;
-            sc_packet.interactions[i].items[2].itemType = interactions_[i].item.at(2).item;
-            sc_packet.interactions[i].items[2].isAlive = !interactions_[i].item.at(2).getEnable;
-            sc_packet.interactions[i].items[3].itemType = interactions_[i].item.at(3).item;
-            sc_packet.interactions[i].items[3].isAlive = !interactions_[i].item.at(3).getEnable;
+            if (!list[i].activeEnable)
+                continue;
+            net_projectile p = gamestate::Zeroed<net_projectile>();
+            p.index = static_cast<unsigned char>(i);
+            p.position = list[i].pos;
+            out.push_back(p);
         }
-        sc_packet.interactions[i].isInteracting = interactions_[i].interactEnable;
-        sc_packet.interactions[i].state = interactions_[i].state;
-    }
+        return out;
+    };
+    outbox_.push_back(QueuedPacket{
+        -1, gamestate::EncodeSnapshot(header, npcs, active(rangeAttacks_, NUM_RANGE_ATTACKS),
+                                      active(stoneAttacks_, NUM_STONES))});
+}
 
-    for (int i = 0; i < stoneAttacks_.size(); ++i)
+std::vector<GameMgr::Outgoing> GameMgr::Tick(TickPhases *phases)
+{
+    std::vector<Outgoing> out;
+    auto mark = chrono::steady_clock::now();
+    std::lock_guard<std::mutex> room_lock(roomLock_);
+    if (phases)
+        phases->lockWait += MsSince(mark);
+    if (!isRunning)
+        return out;
+    UpdateLocked(phases);
+    mark = chrono::steady_clock::now();
+    if (++tickCount_ % 2 == 0) // 로직 60Hz, 스냅샷 30Hz
+        QueueChangesAndSnapshot();
+    if (phases)
+        phases->snapshot += MsSince(mark);
+
+    // 받을 사람을 지금 정한다 (나간 플레이어의 슬롯은 새 접속자가 받았을 수 있으므로 건너뜀).
+    // mergePackets: 한 플레이어에게 가는 이번 틱의 패킷을 MAX_BUFFER 안에서 한 버퍼로 붙인다 (TCP 라 받는 쪽은 그대로 나눠 읽음)
+    long long queued = 0;
+    for (int slot = 0; slot < MAX_NUM_PLAYER; ++slot)
     {
-        sc_packet.stones[i].isActive = stoneAttacks_[i].activeEnable;
-        sc_packet.stones[i].position = stoneAttacks_[i].pos;
+        if (!playerActive_[slot])
+            continue;
+        int current = -1; // out 안에서 이 플레이어의 마지막 버퍼
+        for (auto &q : outbox_)
+        {
+            if (q.slot >= 0 && q.slot != slot)
+                continue;
+            ++queued;
+            if (mergePackets && current >= 0 &&
+                out[static_cast<size_t>(current)].bytes.size() + q.bytes.size() <= static_cast<size_t>(MAX_BUFFER))
+            {
+                auto &b = out[static_cast<size_t>(current)].bytes;
+                b.insert(b.end(), q.bytes.begin(), q.bytes.end());
+                continue;
+            }
+            out.push_back(Outgoing{playerIds[slot], q.bytes});
+            current = static_cast<int>(out.size()) - 1;
+        }
     }
-
-    for (int i = 0; i < 20; ++i)
-    {
-        sc_packet.attacks[i].isActive = rangeAttacks_[i].activeEnable;
-        sc_packet.attacks[i].position = rangeAttacks_[i].pos;
-    }
-
-    return sc_packet;
+    outbox_.clear();
+    packetsQueued += queued;
+    if (phases)
+        phases->fanout += MsSince(mark);
+    return out;
 }
 
 XMFLOAT3 GameMgr::GetPlayerPosition(const int id)

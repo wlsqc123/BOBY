@@ -10,7 +10,7 @@ void SceneLoby::Init(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* pd3dCo
 {
 	glRootSignature = CreateGraphicsRootSignature(pd3dDevice);
 	Vector2 pos = Vector2(0.3f, 0.6f);
-	for (UINT i = 0; i < MAX_PLAYER; ++i)
+	for (UINT i = 0; i < MAX_NUM_PLAYER; ++i)
 	{
 		Font* font = new Font(pd3dDevice, pd3dCommandList, glRootSignature, pos, Vector2(0.12f, 0.18f));
 		pos.y -= 0.38f;
@@ -202,56 +202,50 @@ void SceneLoby::Update(float fTimeElapsed, ServerMgr* servermgr)
 		glRifleIcon->SetFrameCount(1);
 		glSniperIcon->SetFrameCount(0);
 		glShotgunIcon->SetFrameCount(0);
-		glWeaponType = WEAPON_RIFLE;
+		glWeaponType = WeaponRifle;
 	}
 	else if (CheckMousePos(Vector2(0.178f, 0.39f), Vector2(0.324f, 0.6f)))
 	{
 		glRifleIcon->SetFrameCount(0);
 		glSniperIcon->SetFrameCount(1);
 		glShotgunIcon->SetFrameCount(0);
-		glWeaponType = WEAPON_SNIPER;
+		glWeaponType = WeaponSniper;
 	}
 	else if (CheckMousePos(Vector2(0.34f, 0.39f), Vector2(0.49f, 0.6f)))
 	{
 		glRifleIcon->SetFrameCount(0);
 		glSniperIcon->SetFrameCount(0);
 		glShotgunIcon->SetFrameCount(1);
-		glWeaponType = WEAPON_SHOTGUN;
+		glWeaponType = WeaponShotgun;
 	}	
 	
-	servermgr->CSpacket_lobby.weapon_type = glWeaponType;
+	servermgr->CSpacket_lobby.weaponType = glWeaponType;
 	strcpy(servermgr->CSpacket_lobby.name, word.c_str());
 	servermgr->CSpacket_lobby.type = CS_LOBBY_PACKET;
-	servermgr->CSpacket_lobby.size = sizeof(cs_ingame_packet);
+	servermgr->CSpacket_lobby.size = sizeof(cs_lobby_packet);
 	//
 	
 	if (CheckMousePos(Vector2(0.064f, 0.645f), Vector2(0.4f, 0.828f))) {
 		servermgr->CSpacket_lobby.type = CS_READY_PACKET;
-		if (servermgr->CSpacket_lobby.ready == false)
-			servermgr->CSpacket_lobby.ready = true;
+		if (servermgr->CSpacket_lobby.isReady == false)
+			servermgr->CSpacket_lobby.isReady = true;
 	}
 
 	if (servermgr->SCpacket_lobby.type == SC_LOBBY_PACKET)
 	{
 		string name;
-		for (int i = 0; i < MAX_PLAYER; ++i)
+		for (int i = 0; i < MAX_NUM_PLAYER; ++i)
 		{
-			name = servermgr->SCpacket_lobby.info[i].name;
+			name = servermgr->SCpacket_lobby.infos[i].name;
 			glUserName.at(i)->SetWord(name);
 		}
 	}
 
-	if (servermgr->SCpacket_lobby.type == SC_LOBBY_TO_GAME_PACKET) {
+	// 모두 Ready: 게임 화면으로. 내 번호는 곧이어 오는 SC_GAME_START 로 ServerMgr 가 채운다.
+	if (servermgr->SCpacket_lobby.type == SC_LOBBY_TO_GAME_PACKET || servermgr->game.Started()) {
 		servermgr->state = 1;
 		sceneChangeFlag = true;
 		cout << "sceneChangeFlag: " << sceneChangeFlag << endl;
-
-		servermgr->RecvPacket();
-		cout << "ingame packet type: " << servermgr->SCpacket_ingame.type << endl;
-		if (servermgr->SCpacket_ingame.type == SC_SET_ID_PACKET) {
-			cout << "SET_ID_PACKET RECV: " <<  servermgr->SCpacket_ingame.id << endl;
-			servermgr->myID = servermgr->SCpacket_ingame.id;
-		}
 	}
 }
 

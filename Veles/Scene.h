@@ -33,7 +33,7 @@ public:
 
 	virtual void InitWeapon(ID3D12Device* pd3dDevice, ID3D12GraphicsCommandList* pd3dCommandList,WEAPON_TYPE type) {};
 
-	virtual WEAPON_TYPE GetWeaponType() { return WEAPON_RIFLE; }
+	virtual WEAPON_TYPE GetWeaponType() { return WeaponRifle; }
 
 	void SetDsv(ID3D12Resource* dsv) { dsvBuffer = dsv; }
 	void SetDsvDescHeap(ID3D12DescriptorHeap* dsvdesc) { dsvDescriptorHeap = dsvdesc; }

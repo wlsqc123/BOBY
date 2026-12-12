@@ -8,6 +8,7 @@
 #include <atomic>
 #include <map>
 #include <array>
+#include <memory>
 
 #include <d3d12.h>
 #include <DirectXMath.h>
@@ -15,7 +16,14 @@
 #include <DirectXCollision.h>
 
 #include "_pack.h"
-#include "Protocol.h"
+#include "../../Common/Protocol.h"       // 서버/클라이언트 공용 패킷 정의
+#include "../../Common/GameState.h"      // 게임 중 패킷 (스냅샷 만들기)
+#include "../../Common/RecvRingBuffer.h" // 서버/클라이언트 공용 수신 링 버퍼
+#include "../../Common/Map/World.h"      // 서버/클라이언트 공용 맵 (boby_map.json 로더, 높이맵, 충돌)
+#include "../../Common/Map/NavGrid.h"    // 몬스터 길찾기 (격자 A*)
+#include "../../Common/GameBalance.h"     // 데미지, 속도, 감지 범위 같은 게임 수치
+#include "ServerStats.h"                   // 동접 / 부하 측정용 카운터와 틱 시간
+#include "ServerLog.h"                     // 비동기 로그 (LOG_INFO / LOG_WARN ...)
 
 #include <tchar.h>
 
@@ -23,8 +31,11 @@
 #pragma comment(lib, "MSWSock.lib")
 
 constexpr int MAX_AMMO = 0;
-constexpr int MAX_USERS = 400;
-constexpr int MAX_ROOM = 100;
+// 동시 접속 상한: 실행 옵션 --max-users N (기본 kDefaultMaxUsers). 방은 4명씩이라 N / 4 개.
+// 시작할 때 SetCapacity 로 정하고, 스레드를 만든 뒤에는 바꾸지 않는다.
+constexpr int kDefaultMaxUsers = 5000;
+extern int MAX_USERS;
+extern int MAX_ROOM;
 
 constexpr float PLAYER_SPEED = 10;
 
@@ -68,9 +79,11 @@ enum Monster { MAGMA, GOLEM, OGRE };
 
 enum STATIC_OBJECT { CHEST, DOOR, LEVER, STONE, MUD, ROCKS };
 
-enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT };
+enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT, OP_DB }; // OP_DB: DB 스레드가 넘긴 결과 콜백 (LobbyMgr)
 
-enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_END };
+// 슬롯 상태. CLOSING: 소켓은 닫았지만 걸려 있던 수신의 완료 통지를 아직 받지 못한 상태.
+// 그 통지까지 받아야 FREE 로 돌려서, 이전 연결의 늦은 통지가 새 접속자에게 가지 않게 한다.
+enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END };
 
 enum WALL_TYPE { wall, fence };
 
@@ -78,7 +91,7 @@ enum WALL_TYPE { wall, fence };
 struct EX_OVER
 {
     WSAOVERLAPPED m_over;
-    WSABUF m_wsabuf[1];
+    WSABUF m_wsabuf[2]; // 수신 시 링 버퍼의 빈 구간이 둘로 나뉠 수 있어 2개
     unsigned char m_packetbuf[MAX_BUFFER];
     OP_TYPE m_op;
     SOCKET m_csocket; // OP_ACCEPT������ ���
@@ -88,7 +101,7 @@ struct player_status
 {
     int maxhp = 0;
     int hp = 0;
-    float speed = 5.f;
+    float speed = balance::kPlayerSpeed; // 초당 이동 거리 (Common/GameBalance.h)
     float attackSpeed = 0;
     float attackDamage = 0;
     int heal = 0;
@@ -112,8 +125,11 @@ struct Player
     atomic<PL_STATE> m_state;
     SOCKET m_socket;
 
-    EX_OVER m_recv_over;
-    int m_prev_size;
+    EX_OVER m_recv_over;                    // 수신용 OVERLAPPED (데이터는 m_recv_ring 에 받음)
+    bool m_recvPending = false;             // WSARecv 를 걸어 두고 완료 통지를 기다리는 중 (워커 스레드만 사용)
+    // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 를 켠 소켓: 바로 끝난 WSASend / WSARecv 는 IOCP 통지가 오지 않는다
+    std::atomic<bool> skipIocpOnSuccess{false};
+    RecvRingBuffer<MAX_BUFFER> m_recv_ring; // 수신 링 버퍼
 
     ////////
     int r_id;
@@ -141,6 +157,25 @@ struct Player
 
     std::chrono::system_clock::time_point timeDead;
     std::chrono::system_clock::time_point timeReload;
+
+    // 맵 물리 (GameMgr::ProcessPacket)
+    std::chrono::system_clock::time_point lastMoveTime{}; // 지난 입력 패킷 시각 (중력, 용암 피해의 시간 간격)
+    float fallSpeed = 0.f;                                 // 초당 낙하 속도
+    float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
+    float shotBudget = 1.f;                                // 쏠 수 있는 탄 수 (공격 간격마다 1 씩 쌓임, 최대 2)
+    unsigned int lastInputSeq = 0;                         // 마지막으로 반영한 입력 번호 (스냅샷으로 돌려줌)
+
+    // 접속 번호: 슬롯을 새 접속자가 받을 때마다 늘린다. DB 결과처럼 늦게 오는 응답이 같은 접속의 것인지 확인한다
+    // 송신 스레드가 락 없이 읽으므로 atomic (바꾸는 것은 워커 스레드가 플레이어 락 안에서)
+    std::atomic<unsigned int> connSerial{0};
+    // 남용 방지 (LobbyMgr): 접속 IP, 초당 패킷 토큰, 로그인 대기 시간
+    unsigned long peerIp = 0;
+    double packetTokens = 0.0;
+    std::chrono::steady_clock::time_point tokenTime{}, connectedAt{};
+    bool loginTimedOut = false;
+    // DB 기록 (로그인 때 비동기로 불러옴)
+    bool dbLoaded = false;
+    int dbPlayCount = 0, dbClears = 0, dbBestClear = 0;
 
     BoundingOrientedBox OOBB;
 };
@@ -172,6 +207,13 @@ struct NPC
 
     std::chrono::system_clock::time_point time_last_attack;
     std::chrono::system_clock::time_point time_death;
+
+    float fallSpeed = 0.f; // 초당 낙하 속도
+
+    // 길찾기 (GameMgr::TracePlayer). 벽에 막혀 직선으로 못 갈 때 A* 경로를 따라간다.
+    std::vector<mapdata::Vec3> path; // 다음에 갈 지점들
+    size_t pathIndex = 0;
+    std::chrono::system_clock::time_point nextRepath{}; // 이 시각 이후에 경로를 다시 찾는다
 
     BoundingOrientedBox OOBB;
 };
@@ -254,7 +296,8 @@ struct LOBBY_PLAYER_INFO
 
 struct LOBBY_ROOM
 {
-    vector<LOBBY_PLAYER_INFO> pl;
+    vector<LOBBY_PLAYER_INFO> pl; // 로비 순서대로 (게임 중에는 아직 남아 있는 플레이어)
+    bool inGame = false;          // 게임 중인 방에는 새 접속자를 넣지 않는다. 모두 나가면 false 로 돌아감
 };
 
 struct ZONE
@@ -264,8 +307,9 @@ struct ZONE
 };
 
 
-extern array<Player, MAX_USERS> arr_player;
-extern array<LOBBY_ROOM, MAX_ROOM> arr_lobby;
+extern std::unique_ptr<Player[]> arr_player;    // MAX_USERS 개
+extern std::unique_ptr<LOBBY_ROOM[]> arr_lobby; // MAX_ROOM 개
+void SetCapacity(int max_users); // main 에서 스레드를 만들기 전에
 
 
 ////////////////////////////////////////////////////////////////

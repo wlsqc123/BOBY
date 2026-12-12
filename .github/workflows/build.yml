@@ -1,0 +1,312 @@
+name: Build
+
+# 서버, 3D 클라이언트(Veles), 2D 테스트 클라이언트를 실제 MSVC 로 빌드하고,
+# 공용 코드(Common)와 테스트 클라이언트의 테스트를 Linux 에서 돌린다.
+# 컴파일 오류와 경고는 annotation 으로 남겨서 커밋 / PR 화면에서 바로 볼 수 있다.
+
+on:
+  push:
+    branches: [main, 'claude/**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    permissions:
+      contents: write # Draft 릴리스에 빌드 결과를 올리기 위해
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: microsoft/setup-msbuild@v2
+
+      # DB 통합 테스트를 준비하기 위해 러너에 있는 DB 서버와 ODBC 드라이버를 확인한다 (실패해도 빌드에 영향 없음)
+      - name: Probe database tools
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $drivers = (Get-OdbcDriver -Platform '64-bit' | Select-Object -ExpandProperty Name) -join '; '
+          Write-Output "::notice title=Probe ODBC drivers::$drivers"
+          $localdb = (& sqllocaldb info 2>&1 | Out-String).Trim() -replace "`r?`n", '; '
+          Write-Output "::notice title=Probe sqllocaldb::$localdb"
+          $svc = (Get-Service | Where-Object { $_.Name -match 'sql|mysql|postgres' } | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join '; '
+          Write-Output "::notice title=Probe DB services::$svc"
+          $tools = (@('sqlcmd', 'mysql', 'psql', 'sqllocaldb') | ForEach-Object { $c = Get-Command $_ -ErrorAction SilentlyContinue; if ($c) { "$_=$($c.Source)" } else { "$_=missing" } }) -join '; '
+          Write-Output "::notice title=Probe DB tools::$tools"
+
+      - name: Summary header
+        shell: pwsh
+        run: |
+          "| Project | Result | Errors | Warnings |" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "|---|---|---|---|" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      # 프로젝트는 Debug CRT DLL(/MDd)을 쓰므로 Visual Studio 가 없는 PC 에서도 실행되도록
+      # 정적 디버그 CRT(/MTd)로 바꿔서 빌드한다. (_CL_ 은 명령줄 뒤에 붙어 프로젝트 설정을 덮어씀)
+      - name: Server (TCPServer, Debug x64, static CRT)
+        id: server
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:_CL_ = '/MTd'
+          msbuild Server/NEW_IOCP/TCPServer.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 2>&1 | Tee-Object build-server.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name Server -Log build-server.log -ExitCode $code
+          exit $code
+
+      # 부하 테스트와 배포용: 최적화된 Release 빌드 (정적 CRT /MT). 기능 테스트는 위의 Debug 빌드로 한다.
+      - name: Server (TCPServer, Release x64, static CRT)
+        id: server_release
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:_CL_ = '/MT'
+          msbuild Server/NEW_IOCP/TCPServer.vcxproj /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 2>&1 | Tee-Object build-server-release.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name 'Server Release' -Log build-server-release.log -ExitCode $code
+          exit $code
+
+      # Veles 는 VS2019 툴셋(v142)으로 되어 있으나 러너에는 VS2022(v143)만 있어서 툴셋만 바꿔 빌드한다.
+      - name: Veles 3D client (Debug x64)
+        id: veles
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          msbuild Veles/Veles.vcxproj /m /nologo /v:minimal /p:Configuration=Debug /p:Platform=x64 /p:PlatformToolset=v143 2>&1 | Tee-Object build-veles.log
+          $code = $LASTEXITCODE
+          ./.github/scripts/report-build.ps1 -Name Veles -Log build-veles.log -ExitCode $code
+          exit $code
+
+      - name: TestClient2D (CMake, Release x64, static CRT)
+        id: testclient
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cmake -S Server/TestClient2D -B build-testclient -G "Visual Studio 17 2022" -A x64 2>&1 | Tee-Object build-testclient.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            cmake --build build-testclient --config Release -- /m /nologo /v:minimal 2>&1 | Tee-Object -Append build-testclient.log
+            $code = $LASTEXITCODE
+          }
+          ./.github/scripts/report-build.ps1 -Name TestClient2D -Log build-testclient.log -ExitCode $code
+          exit $code
+
+      - name: Package
+        if: always()
+        shell: pwsh
+        run: |
+          $pkg = 'package/BOBY-windows-x64'
+          New-Item -ItemType Directory -Force "$pkg/server", "$pkg/server-debug", "$pkg/testclient", "$pkg/veles", "$pkg/Map" | Out-Null
+          function Copy-Built($pattern, $from, $to) {
+            $f = Get-ChildItem -Path $from -Recurse -Filter $pattern -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($f) { Copy-Item $f.FullName $to; Write-Output "packaged $($f.FullName)" }
+            else { Write-Output "::warning title=Package::$pattern not found under $from" }
+          }
+          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Release' "$pkg/server"
+          # 심볼: VS 프로파일러 / 크래시 덤프에서 함수 이름이 보이게 (exe 와 같은 폴더)
+          Copy-Built 'TCPServer.pdb' 'Server/NEW_IOCP/x64/Release' "$pkg/server"
+          Copy-Built 'TCPServer.exe' 'Server/NEW_IOCP/x64/Debug' "$pkg/server-debug"
+          # 서버, 2D 클라이언트가 같이 읽는 맵 (실행 파일 기준 ../Map/ 에서 찾음)
+          Copy-Item 'Common/Map/boby_map.json', 'Common/Map/map1.raw' "$pkg/Map"
+          Copy-Built 'TestClient2D.exe' 'build-testclient' "$pkg/testclient"
+          Copy-Built 'LoadTest.exe' 'build-testclient' "$pkg/testclient"
+          Copy-Built 'Veles.exe' 'Veles' "$pkg/veles"
+          Copy-Item '.github/package/README.txt' $pkg
+          Get-ChildItem -Recurse $pkg | ForEach-Object { Write-Output "$($_.FullName.Substring((Resolve-Path package).Path.Length)) $($_.Length)" }
+
+      # 실제 서버(방금 묶은 TCPServer.exe)를 띄우고 봇 4개로 게임을 진행하며 맵 로직을 확인한다.
+      # "SMOKE:" 출력은 annotation 으로 남긴다 (통과 목록은 notice 하나, 실패는 각각 error).
+      - name: Server smoke test (real TCPServer.exe + 4 bots)
+        id: smoke
+        if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerSmokeTest.exe -Port 47900 -Title 'Smoke test' -ServerDir server-debug
+
+      # 새로 띄운 서버로 접속 / 로비 / 방 수명 주기를 확인한다 (로비 이탈, 두 방 동시 진행, 게임 중 이탈, 방 재사용)
+      - name: Server lifecycle test (fresh TCPServer.exe)
+        id: lifecycle
+        if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
+
+      # 플레이어 AI: 4명이 알아서 게임을 끝까지 깨는지, 리더 1명 + 엄호 3명으로도 깨는지 (서버 전체의 통합 테스트)
+      - name: AI clear test (4 AI players play the whole game)
+        id: aiclear
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test AutoPlayTest.exe -Port 47940 -Title 'AI clear' -ServerDir server -TestArgs '--limit 480'
+
+      - name: AI escort test (a leader and 3 AI escorts)
+        id: aiescort
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test AutoPlayTest.exe -Port 47941 -Title 'AI escort' -ServerDir server -TestArgs '--escort --limit 480'
+
+      # 남용 방지: 로그인하지 않는 연결, 패킷 도배, IP 당 접속 수 (짧은 제한으로 띄운 서버)
+      - name: Abuse test (login timeout, flood, connections per IP)
+        id: abuse
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerAbuseTest.exe -Port 47920 -Title 'Abuse test' -ServerDir server -ServerArgs '--max-packets-per-sec 100 --login-timeout 2 --max-conn-per-ip 6' -TestArgs '--login-timeout 2 --max-conn-per-ip 6'
+
+      # 크래시 덤프: 일부러 크래시시켜서 덤프 파일과 로그가 남는지 (Release / Debug 빌드 모두)
+      - name: Crash dump test
+        id: crash
+        if: steps.server_release.outcome == 'success' && steps.server.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          ./.github/scripts/run-crash-test.ps1 -ServerDir server -Port 47930
+          $a = $LASTEXITCODE
+          ./.github/scripts/run-crash-test.ps1 -ServerDir server-debug -Port 47931
+          exit ($a + $LASTEXITCODE)
+
+      # DB: 느린 DB(쿼리마다 300ms)에서도 로그인이 기다리지 않는지, 기록이 저장되는지. LocalDB 가 있으면 실제 SQL Server 로도
+      - name: DB test (async DB thread, SQL Server LocalDB if available)
+        id: dbtest
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-db-test.ps1
+
+      # 동접 부하 테스트: Release 서버에 봇 400개 (방 100개) 를 60초 동안 붙인다.
+      # 서버는 [stats] 줄(틱 시간, 송수신량)과 CSV, 봇은 스냅샷 속도 / 간격 / 입력 지연을 남긴다.
+      # 같은 러너에서 서버와 봇이 CPU 를 나눠 쓰므로 절대 성능이 아니라 변경 전후 비교용이다.
+      - name: Load test (Release server, 400 clients)
+        id: load
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47902 -Title 'Load test' -ServerDir server -ServerArgs '--stats ../../../load-server.csv --stats-interval 5 --quiet --max-conn-per-ip 0' -TestArgs '--clients 400 --ramp 100 --duration 60 --threads 4 --csv load-client.csv --server-stats load-server.csv --report load-report.md' -Report load-report.md
+
+      # 장기 실행 테스트: 1,000명이 10분 동안 게임 20~60초 -> 나가기 -> 다시 접속을 반복한다.
+      # 끊김 / 접속 거부 / 로비에 갇힌 봇이 없고, 준비 시간 뒤 서버 메모리와 핸들이 늘지 않는지 (누수) 본다.
+      - name: Soak test (1000 clients, 10 min, reconnect churn)
+        id: soak
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
+
+      # 스트레스 테스트: 봇을 200명씩 상한 없이 늘려 가며 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
+      # 서버는 --max-users 20000 으로 띄워서 서버의 접속 상한이 아니라 성능 한계에서 멈추게 한다.
+      # 그래프는 stress-dashboard.html (아티팩트) 로 남는다.
+      # 한계를 찾는 것이 목적이라 빌드 실패로 치지 않는다. 단계별 표는 실행 요약(Summary)과 annotation 에 남긴다.
+      - name: Stress test (Release server, +200 clients per step)
+        id: stress
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress-dashboard.html --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
+
+      # 비교용 (같은 커밋, 같은 러너): 송신 최적화(패킷 합치기, 버퍼 풀, IOCP 통지 생략) 없이 같은 테스트
+      - name: Stress test baseline (legacy send)
+        id: stress_single
+        if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (legacy send)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --legacy-send --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress1-dashboard.html --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.load.outcome != 'skipped'
+        with:
+          name: load-test-results
+          path: |
+            load-server.csv
+            load-client.csv
+            load-report.md
+            stress-server.csv
+            stress-client.csv
+            stress-report.md
+            stress-dashboard.html
+            soak-server.csv
+            soak-client.csv
+            soak-report.md
+            soak-dashboard.html
+            stress1-server.csv
+            stress1-client.csv
+            stress1-report.md
+            stress1-dashboard.html
+            LoadTest.exe.log
+            server-47902.log
+            server-47903.log
+            server-47905.log
+            crash-test-*.log
+            server-47920.log
+            AutoPlayTest.exe.log
+            server-47940.log
+            server-47941.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: BOBY-windows-x64
+          path: package/
+          if-no-files-found: error
+          retention-days: 30
+
+      # Actions artifact 와 별도로, 같은 zip 을 Draft(비공개) 릴리스 "CI build (latest)" 에 첨부한다.
+      # Draft 는 저장소 관리자만 볼 수 있고, 매 push 마다 이전 Draft 를 지우고 새로 만든다.
+      - name: Attach to draft release
+        if: github.event_name == 'push' && steps.server.outcome == 'success' && steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success' && steps.smoke.outcome == 'success' && steps.lifecycle.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $title = 'CI build (latest)'
+          Compress-Archive -Path package/BOBY-windows-x64 -DestinationPath BOBY-windows-x64.zip -Force
+          $old = gh api "repos/${{ github.repository }}/releases?per_page=100" | ConvertFrom-Json |
+                 Where-Object { $_.draft -and $_.name -eq $title }
+          foreach ($r in $old) { gh api -X DELETE "repos/${{ github.repository }}/releases/$($r.id)" | Out-Null }
+          $notes = "Branch ${{ github.ref_name }}, commit ${{ github.sha }}. Built by the Build workflow; see README.txt inside the zip."
+          # --target 을 주지 않는다: 기본 GITHUB_TOKEN 은 워크플로 파일을 바꾼 커밋을 대상으로 릴리스(태그)를 만들 수 없어서
+          # (403 Resource not accessible by integration) 그런 커밋에서만 실패했다. Draft 는 태그를 만들지 않으므로
+          # 대상 커밋은 notes 에만 적는다.
+          gh release create ci-latest BOBY-windows-x64.zip --draft --title $title --notes $notes --repo ${{ github.repository }}
+
+      - name: Result
+        if: always()
+        shell: pwsh
+        run: |
+          $results = [ordered]@{
+            'Server'       = '${{ steps.server.outcome }}'
+            'ServerRelease' = '${{ steps.server_release.outcome }}'
+            'Veles'        = '${{ steps.veles.outcome }}'
+            'TestClient2D' = '${{ steps.testclient.outcome }}'
+            'SmokeTest'    = '${{ steps.smoke.outcome }}'
+            'Lifecycle'    = '${{ steps.lifecycle.outcome }}'
+            'LoadTest'     = '${{ steps.load.outcome }}'
+            'DbTest'       = '${{ steps.dbtest.outcome }}'
+            'AbuseTest'    = '${{ steps.abuse.outcome }}'
+            'AiClear'      = '${{ steps.aiclear.outcome }}'
+            'AiEscort'     = '${{ steps.aiescort.outcome }}'
+            'CrashDump'    = '${{ steps.crash.outcome }}'
+            'SoakTest'     = '${{ steps.soak.outcome }}'
+            'StressTest'   = '${{ steps.stress.outcome }}'
+            'StressLegacySend' = '${{ steps.stress_single.outcome }}'
+          }
+          # 스트레스 테스트는 한계를 찾는 용도라 실패로 치지 않는다 (결과 표만 남김)
+          $failed = @($results.GetEnumerator() | Where-Object { $_.Key -notlike 'Stress*' -and $_.Value -ne 'success' })
+          $line = ($results.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
+          Write-Output "::notice title=MSVC builds and smoke test::$line"
+          if ($failed.Count -gt 0) { exit 1 }
+
+  linux-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and run tests (Common ring buffer, TestClient2D session)
+        run: |
+          cmake -S Server/TestClient2D -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build -j
+          cd build && ctest --output-on-failure
