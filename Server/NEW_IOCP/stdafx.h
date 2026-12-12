@@ -30,6 +30,11 @@
 #pragma comment(lib,"ws2_32")
 #pragma comment(lib, "MSWSock.lib")
 
+// 게임 시간(쿨타임, 이동량, 유예 시간)은 모두 단조 시계로 잰다. 예전에는 system_clock(벽시계)이라
+// 시간 동기화(NTP)나 시계 변경으로 시각이 뒤로 가거나 건너뛰면 쿨타임과 이동량이 튈 수 있었다.
+// 로그와 통계의 unix 시각(ServerLog, ServerStats)만 벽시계를 쓴다.
+using GameClock = std::chrono::steady_clock;
+
 constexpr int MAX_AMMO = 0;
 // 동시 접속 상한: 실행 옵션 --max-users N (기본 kDefaultMaxUsers). 방은 4명씩이라 N / 4 개.
 // 시작할 때 SetCapacity 로 정하고, 스레드를 만든 뒤에는 바꾸지 않는다.
@@ -83,7 +88,8 @@ enum OP_TYPE { OP_RECV, OP_SEND, OP_ACCEPT, OP_DB }; // OP_DB: DB 스레드가 �
 
 // 슬롯 상태. CLOSING: 소켓은 닫았지만 걸려 있던 수신의 완료 통지를 아직 받지 못한 상태.
 // 그 통지까지 받아야 FREE 로 돌려서, 이전 연결의 늦은 통지가 새 접속자에게 가지 않게 한다.
-enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END };
+// PLST_AWAY: 게임 중 연결을 잃었고 재접속을 기다리는 중 (소켓은 닫혔지만 자리와 캐릭터 상태를 지킨다. 새 접속자에게 주지 않음)
+enum PL_STATE { PLST_FREE, PLST_CONNECTED, PLST_INLOBBY, PLST_INGAME, PLST_CLOSING, PLST_END, PLST_AWAY };
 
 enum WALL_TYPE { wall, fence };
 
@@ -155,11 +161,11 @@ struct Player
     Bullet bullet[5];
     bool reloadEnable;
 
-    std::chrono::system_clock::time_point timeDead;
-    std::chrono::system_clock::time_point timeReload;
+    GameClock::time_point timeDead;
+    GameClock::time_point timeReload;
 
     // 맵 물리 (GameMgr::ProcessPacket)
-    std::chrono::system_clock::time_point lastMoveTime{}; // 지난 입력 패킷 시각 (중력, 용암 피해의 시간 간격)
+    GameClock::time_point lastMoveTime{}; // 지난 입력 패킷 시각 (중력, 용암 피해의 시간 간격)
     float fallSpeed = 0.f;                                 // 초당 낙하 속도
     float lavaDamage = 0.f;                                // 아직 깎지 않은 용암 피해 (소수점 누적)
     float shotBudget = 1.f;                                // 쏠 수 있는 탄 수 (공격 간격마다 1 씩 쌓임, 최대 2)
@@ -176,6 +182,11 @@ struct Player
     // DB 기록 (로그인 때 비동기로 불러옴)
     bool dbLoaded = false;
     int dbPlayCount = 0, dbClears = 0, dbBestClear = 0;
+    // 재접속 (워커 스레드가 고친다)
+    unsigned long long sessionToken = 0;            // 로그인 때 발급 (SC_SESSION)
+    bool keepForReconnect = false;                  // 연결을 잃어서 닫는 중: 다 닫히면 FREE 대신 AWAY
+    std::chrono::steady_clock::time_point awayUntil{}; // 이때까지 다시 오지 않으면 게임에서 뺀다
+    std::atomic<long long> lastRecvMs{0};           // 마지막으로 받은 시각 (입력 없음 판정, 틱 스레드가 읽음)
 
     BoundingOrientedBox OOBB;
 };
@@ -205,15 +216,15 @@ struct NPC
     Vector3 Lookvec;
     Vector3 camLookvec;
 
-    std::chrono::system_clock::time_point time_last_attack;
-    std::chrono::system_clock::time_point time_death;
+    GameClock::time_point time_last_attack;
+    GameClock::time_point time_death;
 
     float fallSpeed = 0.f; // 초당 낙하 속도
 
     // 길찾기 (GameMgr::TracePlayer). 벽에 막혀 직선으로 못 갈 때 A* 경로를 따라간다.
     std::vector<mapdata::Vec3> path; // 다음에 갈 지점들
     size_t pathIndex = 0;
-    std::chrono::system_clock::time_point nextRepath{}; // 이 시각 이후에 경로를 다시 찾는다
+    GameClock::time_point nextRepath{}; // 이 시각 이후에 경로를 다시 찾는다
 
     BoundingOrientedBox OOBB;
 };
@@ -252,7 +263,7 @@ struct RangeAttack
     BoundingOrientedBox OOBB;
     bool activeEnable;
     float speed;
-    std::chrono::system_clock::time_point liveTime;
+    GameClock::time_point liveTime;
 };
 
 struct Client

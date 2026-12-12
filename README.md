@@ -27,6 +27,8 @@
 | 느린 DB(쿼리 300ms)에서 로그인 | 워커 스레드가 DB 응답을 기다림 | **로비 입장 4 ms**, 기록은 DB 스레드가 1.2초 뒤에 채움 |
 | 워커 / 틱 스레드 데이터 경합 (ThreadSanitizer) | 13~14건 | **0건** |
 | 장기 실행: 1,000명 10분, 게임 → 나가기 → 재접속 반복 | — | **재접속 14,110번, 끊김 0, 메모리 +0.3 MB, 핸들 증가 0** |
+| 게임 중 연결이 끊기면 | 캐릭터가 바로 죽고 로비부터 | **30초 동안 자리를 지키고 토큰으로 같은 자리 복귀** (부하 속 4,220번 복귀, 거절 0) |
+| 서버를 내리면 (Ctrl+C) | 진행 중인 게임 결과가 사라짐 | **연결을 FIN 으로 닫고 게임 결과를 저장한 뒤 종료** (CI: SQL Server 로 다시 띄워 확인) |
 | 플레이어 AI 4명으로 게임 클리어 | — | **99초, 사망 0** (리더 1 + 엄호 AI 3: 144초) |
 
 ## 구조
@@ -94,7 +96,7 @@ server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0 --max-u
 testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 ```
 
-주요 서버 옵션: `--tick-threads N`, `--send-threads N` (기본 2), `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
+주요 서버 옵션: `--reconnect-grace N` (기본 30), `--idle-timeout N`, `--tick-threads N`, `--send-threads N` (기본 2), `--max-users N` (기본 5000), `--db "odbc:<연결 문자열>"`, `--max-packets-per-sec`, `--login-timeout`, `--max-conn-per-ip`.
 전체 목록과 3D 클라이언트 실행 방법은 `.github/package/README.txt` (zip 안의 README) 에 있습니다.
 
 ### 직접 빌드
@@ -117,6 +119,8 @@ testclient\LoadTest.exe --step 200 --server-stats ..\server\server.csv
 | 남용 방지 테스트 | 로그인 안 하는 연결, 패킷 도배, IP 당 접속 수 |
 | 크래시 덤프 | 일부러 크래시시켜 덤프와 로그가 남는지 (Release / Debug) |
 | DB 테스트 | 느린 DB 에서도 로그인이 멈추지 않는지, 실제 SQL Server(LocalDB) 저장 → 서버 재시작 후에도 남는지 |
+| 정상 종료 | 게임 중 서버가 종료해도 모든 연결이 FIN, 종료 코드 0, 실제 DB 에 그 게임이 저장되는지 |
+| 재접속 | 연결을 잃은 캐릭터가 남는지, 토큰으로 같은 자리·위치로 돌아오는지, 남의 / 모르는 / 시간이 지난 토큰 거절, 입력 없는 연결 정리 |
 | 장기 실행 | 1,000명 10분 재접속 반복: 끊김 / 로비에 갇힘 0, 서버 메모리와 핸들이 늘지 않는지 (그래프 HTML 은 아티팩트) |
 | AI 플레이 | AI 4명이 게임을 끝까지 클리어, 리더 + 엄호 AI 3명으로도 클리어 |
 | 부하 / 스트레스 | 400명 60초, 200명씩 상한 없이 (송신 최적화를 끈 `--legacy-send` 로 같은 테스트를 돌려 비교). 결과 표와 틱 구간별 시간은 실행 요약, 그래프 HTML 은 아티팩트 |

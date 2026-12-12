@@ -7,20 +7,31 @@ param(
     [string]$ServerDir = 'server',                # package 안의 서버 폴더 (server: Release, server-debug: Debug)
     [string]$ServerArgs = '',                     # 서버에 더 넘길 인자 (예: --stats stats.csv --quiet)
     [string]$TestArgs = '',                       # 테스트 프로그램에 더 넘길 인자
-    [string]$Report = ''                          # 테스트가 만든 마크다운 표: 실행 요약(Summary)과 annotation 에 남긴다
+    [string]$Report = '',                         # 테스트가 만든 마크다운 표: 실행 요약(Summary)과 annotation 에 남긴다
+    [switch]$ExpectServerExit                     # 서버가 스스로 정상 종료해야 하는 테스트 (종료 코드 0, "[shutdown] done")
 )
 
 $serverDir = Resolve-Path "package/BOBY-windows-x64/$ServerDir"
 $log = "server-$Port.log"
 $srv = Start-Process -FilePath "$serverDir/TCPServer.exe" -ArgumentList "$Port $ServerArgs" -WorkingDirectory $serverDir -PassThru `
        -RedirectStandardOutput $log -RedirectStandardError "server-$Port-err.log"
+$null = $srv.Handle # 나중에 ExitCode 를 읽으려면 핸들을 미리 잡아 둬야 한다
 Start-Sleep -Seconds 3
 
 $exe = Get-ChildItem build-testclient -Recurse -Filter $Test | Select-Object -First 1
 $extra = if ($TestArgs) { $TestArgs -split ' ' } else { @() }
 & $exe.FullName --map Common/Map/boby_map.json --port $Port @extra 2>&1 | Tee-Object "$Test.log"
 $code = $LASTEXITCODE
-$alive = -not $srv.HasExited
+$serverExitOk = $true
+if ($ExpectServerExit) {
+    $exited = $srv.WaitForExit(30000)
+    $alive = -not $exited
+    $done = Select-String -Path $log -Pattern '\[shutdown\] done' -Quiet
+    $serverExitOk = $exited -and $srv.ExitCode -eq 0 -and $done
+    if ($serverExitOk) { Write-Output "::notice title=${Title}::server shut down by itself, exit code 0" }
+    else { Write-Output "::error title=${Title}::server did not shut down cleanly (exited $exited, code $(if ($exited) { $srv.ExitCode }), log line $done)" }
+}
+else { $alive = -not $srv.HasExited }
 if ($alive) { Stop-Process -Id $srv.Id -Force }
 Start-Sleep -Seconds 1
 
@@ -43,8 +54,9 @@ if ($Report -and (Test-Path $Report)) {
 $resultLine = Get-Content "$Test.log" | Where-Object { $_ -match '^RESULT ' } | Select-Object -Last 1
 if ($resultLine) { Write-Output "::notice title=${Title} result::$resultLine" }
 $serverTail = ($serverLines | Select-Object -Last 15) -join '%0A'
-if (-not $alive) { Write-Output "::error title=Server exited during ${Title}::$serverTail" }
+if (-not $alive -and -not $ExpectServerExit) { Write-Output "::error title=Server exited during ${Title}::$serverTail" }
 Write-Output "::notice title=${Title} server log (tail)::$serverTail"
 Write-Output "::notice title=${Title}::exit $code, server alive at the end: $alive"
-if (-not $alive) { exit 1 }
+if ($ExpectServerExit) { if (-not $serverExitOk) { exit 1 } }
+elseif (-not $alive) { exit 1 }
 exit $code

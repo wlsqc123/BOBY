@@ -3,6 +3,7 @@
 #include "MSWSock.h"
 #include "WS2tcpip.h"
 #include <algorithm>
+#include <random>
 
 LobbyMgr::LobbyMgr():
     retval(0), addrlen(0), buf{}, wsa(), sock(0), listen_sock(0), client_sock(0), serveraddr(), ip_addr{}, clientaddr(),
@@ -50,17 +51,17 @@ void LobbyMgr::run_on_worker(std::function<void()> fn)
     PostToWorker(iocp_, std::move(fn));
 }
 
-void LobbyMgr::request_disconnect(int p_id, unsigned int serial, const char *reason)
+void LobbyMgr::request_disconnect(int p_id, unsigned int serial, const char *reason, bool connection_lost)
 {
     // 예전에는 다른 스레드에서 소켓을 shutdown 하고, 걸려 있던 수신이 실패로 끝나면 워커가 정리하기를 기다렸다.
     // shutdown 만으로는 그 수신이 끝난다는 보장이 없어서 연결이 반쯤 닫힌 채 남을 수 있었다 (CI 에서 로그인 시간 제한이
     // 동작했는데도 클라이언트 쪽 연결이 닫히지 않음). 이제 워커에게 직접 맡긴다: 워커가 disconnect 해서 소켓을 닫는다.
     std::string why = reason;
-    run_on_worker([this, p_id, serial, why] {
+    run_on_worker([this, p_id, serial, why, connection_lost] {
         if (arr_player[p_id].connSerial != serial)
             return; // 이미 끊기고 다른 접속자가 받은 슬롯
         LOG_WARN("player %d: %s, disconnect", p_id, why.c_str());
-        disconnect(p_id);
+        disconnect(p_id, connection_lost);
     });
 }
 
@@ -80,13 +81,34 @@ void LobbyMgr::check_login_timeouts()
     // 정리(disconnect)는 워커 스레드가 한다 (request_disconnect 로 넘김).
     static auto last = chrono::steady_clock::now();
     const auto now = chrono::steady_clock::now();
-    if (loginTimeoutSec <= 0 || now - last < chrono::seconds(1))
+    if (now - last < chrono::seconds(1))
         return;
     last = now;
+    const long long now_ms = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count();
     for (int i = 0; i < MAX_USERS; ++i)
     {
         Player &pl = arr_player[i];
         lock_guard<mutex> gl{pl.m_slock};
+        // 재접속을 기다리던 자리: 시간이 지났으면 워커가 게임에서 뺀다
+        if (pl.m_state == PLST_AWAY)
+        {
+            if (now >= pl.awayUntil)
+                run_on_worker([this, i] { expire_away(i); });
+            continue;
+        }
+        // 게임 중 아무것도 받지 못함 (케이블이 빠진 것처럼 FIN / RST 없이 사라진 연결): 연결을 잃은 것으로
+        if (idleTimeoutSec > 0 && pl.m_state == PLST_INGAME && pl.r_id >= 0 && !arr_game[pl.r_id].isEnding &&
+            now_ms - pl.lastRecvMs.load() > idleTimeoutSec * 1000LL)
+        {
+            pl.lastRecvMs = now_ms; // 한 번만 요청
+            ++g_stats.idleDrops;
+            char why[64];
+            std::snprintf(why, sizeof(why), "nothing received for %d s in game", idleTimeoutSec);
+            request_disconnect(i, pl.connSerial, why, true);
+            continue;
+        }
+        if (loginTimeoutSec <= 0)
+            continue;
         if (pl.m_state != PLST_CONNECTED || pl.loginTimedOut || now - pl.connectedAt < chrono::seconds(loginTimeoutSec))
             continue;
         pl.loginTimedOut = true;
@@ -122,19 +144,28 @@ void LobbyMgr::on_player_loaded(int p_id, unsigned int serial, bool ok, const db
 void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
 {
     LOG_INFO("IOCP worker thread running");
+    listenSocket_ = l_socket;
 
-    while (true)
+    while (!workerExit_)
     {
+        if (draining_)
+        {
+            CheckDrain();
+            if (workerExit_)
+                break;
+        }
         DWORD num_bytes = 0;
         ULONG_PTR ikey = 0;
         WSAOVERLAPPED *over = nullptr;
 
-        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, INFINITE);
+        // 종료 중에는 0.1초마다 깨어나 클라이언트가 다 닫았는지 본다
+        BOOL ret = GetQueuedCompletionStatus(h_iocp, &num_bytes, &ikey, &over, draining_ ? 100 : INFINITE);
         ++g_stats.completions;
         if (over == nullptr)
         {
-            // 완료된 작업 없이 실패 (IOCP 자체 오류)
-            display_error("GQCS : ", WSAGetLastError());
+            // 완료된 작업 없이 실패 (IOCP 자체 오류, 또는 종료 중 대기 시간 초과)
+            if (!draining_)
+                display_error("GQCS : ", WSAGetLastError());
             continue;
         }
 
@@ -161,9 +192,11 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             // 0 바이트: 상대가 연결을 정상 종료. 실패: 연결 끊김. CLOSING: 닫는 중이던 연결의 마지막 통지
             if (FALSE == ret || 0 == num_bytes || pl.m_state == PLST_CLOSING || pl.m_state == PLST_FREE)
             {
-                disconnect(key);
+                // 수신 실패(리셋 등)는 연결을 잃은 것, 0 바이트는 상대가 정상 종료한 것
+                disconnect(key, FALSE == ret);
                 break;
             }
+            pl.lastRecvMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
 
             auto &ring = pl.m_recv_ring;
             ring.CommitWrite(num_bytes); // WSARecv 가 링 버퍼에 직접 쓴 만큼 write 위치 이동
@@ -226,7 +259,7 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             if (FALSE == ret)
                 ++g_stats.sendFailures;
             if (FALSE == ret && arr_player[key].m_socket == ex_over->m_csocket)
-                disconnect(key);
+                disconnect(key, true);
             ReleaseSendOver(ex_over);
             break;
         }
@@ -240,6 +273,10 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             else
             {
                 ++g_stats.accepts;
+                // AcceptEx 로 받은 소켓은 이걸 해 줘야 보통 소켓처럼 shutdown / getpeername 이 된다.
+                // (예전에는 빠져 있어서 정상 종료의 shutdown(SD_SEND) 이 WSAENOTCONN 으로 실패했고, FIN 이 가지 않았다)
+                setsockopt(ex_over->m_csocket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                           reinterpret_cast<const char *>(&l_socket), sizeof(l_socket));
                 // 접속한 쪽의 IP (AcceptEx 가 버퍼에 주소를 남긴다). IP 하나의 동시 접속 수를 제한한다.
                 sockaddr *local = nullptr, *remote = nullptr;
                 int local_len = 0, remote_len = 0;
@@ -297,25 +334,34 @@ void LobbyMgr::acceptClient()
 {
 }
 
-void LobbyMgr::disconnect(int p_id)
+void LobbyMgr::disconnect(int p_id, bool connection_lost)
 {
     // 워커 스레드에서만 부른다.
     //  1) 처음 부르면: 소켓을 닫고 CLOSING. 걸려 있던 수신은 실패로 끝나며 다시 여기로 온다.
     //  2) 걸려 있는 수신이 없으면 (또는 그 마지막 통지가 오면): FREE 로 돌려 새 접속자가 쓸 수 있게 한다.
+    //     게임 중에 연결을 잃었으면 FREE 대신 AWAY: 자리와 캐릭터를 지키고 재접속을 기다린다 (expire_away 가 정리).
     Player &pl = arr_player[p_id];
     PL_STATE previous;
+    bool now_free = false;
     {
         lock_guard<mutex> gl{pl.m_slock};
         previous = pl.m_state;
-        if (previous == PLST_FREE)
+        if (previous == PLST_FREE || previous == PLST_AWAY)
             return;
         if (previous != PLST_CLOSING)
         {
             closesocket(pl.m_socket);
+            pl.keepForReconnect = connection_lost && previous == PLST_INGAME && reconnectGraceSec > 0 &&
+                                  pl.r_id >= 0 && !arr_game[pl.r_id].isEnding;
+            if (pl.keepForReconnect)
+                pl.awayUntil = chrono::steady_clock::now() + chrono::seconds(reconnectGraceSec);
             pl.m_state = PLST_CLOSING;
         }
         if (!pl.m_recvPending)
-            pl.m_state = PLST_FREE;
+        {
+            pl.m_state = pl.keepForReconnect ? PLST_AWAY : PLST_FREE;
+            now_free = !pl.keepForReconnect;
+        }
     }
     if (previous != PLST_CLOSING)
     {
@@ -323,12 +369,163 @@ void LobbyMgr::disconnect(int p_id)
         auto it = ipConnections_.find(pl.peerIp);
         if (it != ipConnections_.end() && --it->second <= 0)
             ipConnections_.erase(it);
-        if (!quietDisconnects)
-            LOG_INFO("player %d disconnected", p_id);
-        // 처음 끊길 때 한 번만: 로비 / 게임에서 뺀다
-        if (previous == PLST_INLOBBY || previous == PLST_INGAME)
-            leave_room(p_id, previous);
+        if (pl.keepForReconnect)
+        {
+            ++g_stats.connectionsKept;
+            if (!quietDisconnects)
+                LOG_INFO("player %d lost the connection in room %d, keeping the slot for %d s", p_id, pl.r_id,
+                         reconnectGraceSec);
+        }
+        else
+        {
+            if (!quietDisconnects)
+                LOG_INFO("player %d disconnected", p_id);
+            // 처음 끊길 때 한 번만: 로비 / 게임에서 뺀다
+            if (previous == PLST_INLOBBY || previous == PLST_INGAME)
+                leave_room(p_id, previous);
+        }
     }
+    if (now_free)
+        forget_session(p_id);
+}
+
+void LobbyMgr::forget_session(int p_id)
+{
+    Player &pl = arr_player[p_id];
+    if (pl.sessionToken != 0)
+    {
+        auto it = sessions_.find(pl.sessionToken);
+        if (it != sessions_.end() && it->second == p_id)
+            sessions_.erase(it);
+        pl.sessionToken = 0;
+    }
+    pl.keepForReconnect = false;
+}
+
+unsigned long long LobbyMgr::NewSessionToken()
+{
+    // 추측할 수 없게 운영체제 난수로 (MSVC 의 random_device 는 BCryptGenRandom). 0 은 "없음" 이라 쓰지 않는다
+    static std::random_device rd;
+    for (;;)
+    {
+        const unsigned long long t = (static_cast<unsigned long long>(rd()) << 32) ^ rd();
+        if (t != 0 && sessions_.find(t) == sessions_.end())
+            return t;
+    }
+}
+
+void LobbyMgr::expire_away(int p_id)
+{
+    // 워커 스레드. 시간 안에 돌아오지 않았다: 이제 게임에서 뺀다 (나간 것과 같은 처리)
+    Player &pl = arr_player[p_id];
+    {
+        lock_guard<mutex> gl{pl.m_slock};
+        if (pl.m_state != PLST_AWAY || chrono::steady_clock::now() < pl.awayUntil)
+            return;
+    }
+    ++g_stats.awayExpired;
+    if (!quietDisconnects)
+        LOG_INFO("player %d did not come back within %d s, leaving the game", p_id, reconnectGraceSec);
+    leave_room(p_id, PLST_INGAME);
+    {
+        lock_guard<mutex> gl{pl.m_slock};
+        pl.m_state = PLST_FREE;
+    }
+    forget_session(p_id);
+}
+
+void LobbyMgr::handle_reconnect(int p_id, unsigned long long token)
+{
+    // 워커 스레드. p_id: 새 연결 (CONNECTED). 토큰의 주인이 AWAY 면 그 자리와 캐릭터를 새 연결로 옮긴다.
+    auto reply = [this, p_id](int result, int index) {
+        sc_reconnect_result_packet r{};
+        r.size = sizeof(r);
+        r.type = SC_RECONNECT_RESULT_PACKET;
+        r.result = result;
+        r.playerIndex = index;
+        do_send(p_id, &r);
+        if (result == ReconnectOk)
+            ++g_stats.reconnects;
+        else
+            ++g_stats.reconnectFailed;
+    };
+    auto it = token != 0 ? sessions_.find(token) : sessions_.end();
+    if (it == sessions_.end() || it->second == p_id)
+        return reply(ReconnectUnknown, -1);
+    const int old_id = it->second;
+    Player &old = arr_player[old_id];
+    const PL_STATE old_state = old.m_state;
+    if (old_state == PLST_CLOSING && old.keepForReconnect)
+        return reply(ReconnectRetry, -1); // 이전 연결의 마지막 수신 통지를 아직 기다리는 중
+    if (old_state != PLST_AWAY)
+        return reply(ReconnectUnknown, -1); // 아직 연결되어 있거나 이미 나간 세션
+    const int r_id = old.r_id;
+    if (r_id < 0 || r_id >= MAX_ROOM || arr_game[r_id].isEnding)
+    {
+        old.awayUntil = chrono::steady_clock::now();
+        expire_away(old_id);
+        return reply(ReconnectGameOver, -1);
+    }
+
+    Player &pl = arr_player[p_id];
+    const int slot = arr_game[r_id].RebindPlayer(old_id, p_id, [&] {
+        // 캐릭터 상태를 새 슬롯으로 (연결 단위 값은 새 연결 것을 그대로 둔다)
+        std::memcpy(pl.name, old.name, sizeof(pl.name));
+        pl.r_id = old.r_id;
+        pl.ready = old.ready;
+        pl.id = p_id;
+        pl.status = old.status;
+        pl.pl_items = old.pl_items;
+        pl.currentItem = old.currentItem;
+        pl.activeItem = old.activeItem;
+        pl.wp_type = old.wp_type;
+        pl.InitPos = old.InitPos;
+        pl.CurPos = old.CurPos;
+        pl.PrevPos = old.PrevPos;
+        pl.pl_look = old.pl_look;
+        pl.cam_look = old.cam_look;
+        pl.state = old.state;
+        for (int i = 0; i < 5; ++i)
+            pl.bullet[i] = old.bullet[i];
+        pl.reloadEnable = old.reloadEnable;
+        pl.timeDead = old.timeDead;
+        pl.timeReload = old.timeReload;
+        pl.lastMoveTime = GameClock::now(); // 끊겨 있던 시간만큼 중력 / 용암이 한 번에 적용되지 않게
+        pl.fallSpeed = 0.f;
+        pl.lavaDamage = old.lavaDamage;
+        pl.shotBudget = old.shotBudget;
+        pl.lastInputSeq = 0; // 새 연결의 입력 번호는 1부터
+        pl.dbLoaded = old.dbLoaded;
+        pl.dbPlayCount = old.dbPlayCount;
+        pl.dbClears = old.dbClears;
+        pl.dbBestClear = old.dbBestClear;
+        pl.OOBB = old.OOBB;
+    });
+    if (slot < 0)
+    {
+        old.awayUntil = chrono::steady_clock::now();
+        expire_away(old_id);
+        return reply(ReconnectGameOver, -1);
+    }
+    for (auto &info : arr_lobby[r_id].pl)
+        if (info.id == old_id)
+            info.id = p_id;
+    {
+        lock_guard<mutex> gl{pl.m_slock};
+        pl.m_state = PLST_INGAME;
+    }
+    {
+        lock_guard<mutex> gl{old.m_slock};
+        old.m_state = PLST_FREE;
+        old.r_id = -1;
+    }
+    old.sessionToken = 0;
+    old.keepForReconnect = false;
+    pl.sessionToken = token;
+    it->second = p_id;
+    if (!quietDisconnects)
+        LOG_INFO("player %d came back as player %d (room %d, slot %d)", old_id, p_id, r_id, slot);
+    reply(ReconnectOk, slot); // SC_GAME_START(지금 상태)는 틱 스레드가 이어서 보낸다 (순서가 바뀌어도 클라이언트가 처리)
 }
 
 void LobbyMgr::display_error(const char *msg, int err_no)
@@ -407,6 +604,99 @@ void LobbyMgr::StartSenders()
         senders_.emplace_back([this, i] { SendLoop(i); });
 }
 
+void LobbyMgr::RequestShutdown(const char *why)
+{
+    if (shuttingDown_.exchange(true))
+        return;
+    LOG_INFO("[shutdown] requested (%s): saving games and closing connections", why);
+    run_on_worker([this] { BeginShutdown(); });
+}
+
+void LobbyMgr::BeginShutdown()
+{
+    // 워커 스레드. 접속 상태는 여기서만 고치므로 다른 스레드와 겹치지 않는다.
+    if (listenSocket_ != INVALID_SOCKET)
+    {
+        closesocket(listenSocket_); // 새 접속을 받지 않는다 (걸어 둔 AcceptEx 는 실패로 끝남)
+        listenSocket_ = INVALID_SOCKET;
+    }
+    int closed = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        Player &pl = arr_player[i];
+        PL_STATE st;
+        {
+            lock_guard<mutex> gl{pl.m_slock};
+            st = pl.m_state;
+            if ((st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME) &&
+                ::shutdown(pl.m_socket, SD_SEND) == SOCKET_ERROR) // 클라이언트에게 FIN (정상 종료로 보이게)
+                LOG_WARN("[shutdown] player %d: shutdown(send) failed, WSA error %d", i, WSAGetLastError());
+        }
+        if (st == PLST_AWAY)
+        {
+            // 재접속을 기다리던 자리: 지금 나간 것으로 처리 (결과 저장)
+            pl.awayUntil = GameClock::time_point{};
+            expire_away(i);
+            ++savedOnShutdown;
+        }
+        else if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
+        {
+            // 소켓은 아직 닫지 않는다: 클라이언트가 FIN 을 받고 닫으면 수신이 0 바이트로 끝나고, 그때 평소처럼
+            // disconnect -> leave_room 이 게임 결과를 DB 큐에 넣는다. 오래 걸리면 CheckDrain 이 직접 닫는다.
+            savedOnShutdown += st == PLST_INGAME ? 1 : 0;
+            ++closed;
+        }
+    }
+    LOG_INFO("[shutdown] sent FIN to %d connections (%d in a game), waiting up to 3 s for them to close", closed,
+             savedOnShutdown);
+    draining_ = true;
+    drainDeadline_ = GameClock::now() + chrono::seconds(3);
+    CheckDrain();
+}
+
+void LobbyMgr::CheckDrain()
+{
+    // 워커 스레드. 남은 연결이 없거나 시간이 다 되면 남은 것을 닫고 워커를 끝낸다
+    const auto now = GameClock::now();
+    if (now - lastDrainCheck_ < chrono::milliseconds(100) && now < drainDeadline_)
+        return;
+    lastDrainCheck_ = now;
+    int open = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        const PL_STATE st = arr_player[i].m_state;
+        open += (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME || st == PLST_CLOSING) ? 1 : 0;
+    }
+    if (open > 0 && now < drainDeadline_)
+        return;
+    int forced = 0;
+    for (int i = 0; i < MAX_USERS; ++i)
+    {
+        const PL_STATE st = arr_player[i].m_state;
+        if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
+        {
+            disconnect(i, false); // 게임 중이면 결과를 DB 큐에 넣는다
+            ++forced;
+        }
+    }
+    LOG_INFO("[shutdown] connections closed: %d forced after the wait", forced);
+    workerExit_ = true;
+}
+
+void LobbyMgr::StopThreads()
+{
+    stopTicks_ = true;
+    stopSenders_ = true;
+    for (int i = 0; i < sendThreads; ++i)
+    {
+        std::lock_guard<std::mutex> lg(sendQueues_[i].m);
+        sendQueues_[i].cv.notify_all();
+    }
+    for (auto &t : senders_)
+        if (t.joinable())
+            t.join();
+}
+
 void LobbyMgr::SendLoop(int index)
 {
     SendQueue &q = sendQueues_[index];
@@ -415,7 +705,9 @@ void LobbyMgr::SendLoop(int index)
     {
         {
             std::unique_lock<std::mutex> lk(q.m);
-            q.cv.wait(lk, [&q] { return !q.jobs.empty(); });
+            q.cv.wait(lk, [this, &q] { return !q.jobs.empty() || stopSenders_.load(); });
+            if (q.jobs.empty() && stopSenders_.load())
+                return;
             batch.swap(q.jobs);
         }
         const auto start = chrono::steady_clock::now();
@@ -469,7 +761,11 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial, int len)
     lock_guard<mutex> gl{arr_player[p_id].m_slock};
     // 끊긴(또는 끊는 중인) 슬롯에는 보내지 않는다
     const PL_STATE state = arr_player[p_id].m_state;
-    if (state == PLST_FREE || state == PLST_CLOSING)
+    if (state == PLST_FREE || state == PLST_CLOSING || state == PLST_AWAY)
+        return;
+    // 종료 중: 이미 FIN 을 보낸(shutdown(SD_SEND)) 소켓이라 WSASend 는 실패한다. 그 실패를 "연결을 잃음"으로 처리해
+    // 클라이언트가 닫기 전에 소켓을 닫으면 RST 가 된다 (CI 에서 4개 중 1개). 종료 중에는 아무것도 보내지 않는다
+    if (shuttingDown_.load())
         return;
     if (expected_serial != kAnySerial && arr_player[p_id].connSerial != expected_serial)
         return; // 큐에 있는 동안 끊기고 다른 접속자가 이 슬롯을 받았다
@@ -513,7 +809,7 @@ void LobbyMgr::do_send(int p_id, void *p, unsigned int expected_serial, int len)
             // 정리(disconnect)는 워커 스레드에서만 한다 (틱 스레드에서 방 목록을 고치지 않게): 워커에게 넘긴다.
             ReleaseSendOver(s_over);
             display_error("WSASend", err_no);
-            request_disconnect(p_id, arr_player[p_id].connSerial, "send failed");
+            request_disconnect(p_id, arr_player[p_id].connSerial, "send failed", true);
         }
     }
 }
@@ -555,12 +851,16 @@ int ExpectedPacketSize(PL_STATE state)
 
 void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
 {
+    if (shuttingDown_.load())
+        return; // 종료 중: 새 로그인 / Ready / 재접속을 받지 않는다 (게임 입력도 더는 의미 없음)
     // 패킷 크기가 지금 상태에서 받을 구조체와 다르면 버린다.
     // (작은 패킷을 큰 구조체로 읽으면 수신 버퍼 밖을 읽게 된다)
     {
         int packet_size;
         memcpy(&packet_size, p_buf, sizeof(int));
-        const int expected = ExpectedPacketSize(arr_player[p_id].m_state);
+        int expected = ExpectedPacketSize(arr_player[p_id].m_state);
+        if (arr_player[p_id].m_state == PLST_CONNECTED && packet_size == static_cast<int>(sizeof(cs_reconnect_packet)))
+            expected = packet_size; // 새 연결의 첫 패킷은 로그인 또는 재접속
         if (expected != 0 && packet_size != expected)
         {
             LOG_WARN("player %d: ignored packet of %d bytes (expected %d)", p_id, packet_size, expected);
@@ -573,9 +873,18 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
     case PLST_FREE:
     case PLST_CLOSING: // 끊는 중인 연결의 남은 패킷은 처리하지 않는다
     case PLST_END:
+    case PLST_AWAY:
         break;
     case PLST_CONNECTED:
     {
+        int first_type;
+        memcpy(&first_type, p_buf + sizeof(int), sizeof(int));
+        if (first_type == CS_RECONNECT_PACKET)
+        {
+            const auto *rp = reinterpret_cast<cs_reconnect_packet *>(p_buf);
+            handle_reconnect(p_id, rp->token);
+            break; // 실패했으면 이 연결은 CONNECTED 그대로: 이어서 평소처럼 로그인할 수 있다
+        }
         auto cspacket = reinterpret_cast<cs_lobby_packet *>(p_buf);
 
         // 플레이어 닉네임을 받아서 저장 (길이 제한, NUL 보장)
@@ -608,6 +917,21 @@ void LobbyMgr::process_packet(int p_id, unsigned char *p_buf)
         info.id = p_id;
         arr_lobby[r_id].pl.emplace_back(info);
         arr_player[p_id].m_state = PLST_INLOBBY;
+
+        // 재접속 토큰 (게임 중 연결을 잃으면 이것으로 돌아온다)
+        if (reconnectGraceSec > 0)
+        {
+            forget_session(p_id);
+            const unsigned long long token = NewSessionToken();
+            sessions_[token] = p_id;
+            arr_player[p_id].sessionToken = token;
+            sc_session_packet session{};
+            session.size = sizeof(session);
+            session.type = SC_SESSION_PACKET;
+            session.graceSeconds = reconnectGraceSec;
+            session.token = token;
+            do_send(p_id, &session);
+        }
 
         // 방 안 모두에게 새 로비 상태를 알린다
         broadcast_lobby(r_id);
@@ -804,7 +1128,7 @@ void LobbyMgr::Update(int thread_index, int thread_count)
     constexpr auto kTick = chrono::microseconds(1000000 / 60);
     auto next = chrono::steady_clock::now();
     std::vector<std::vector<SendJob>> to_send(static_cast<size_t>((std::max)(1, sendThreads)));
-    while (true)
+    while (!stopTicks_.load())
     {
         const auto tick_start = chrono::steady_clock::now();
         int running = 0;
@@ -867,13 +1191,16 @@ void LobbyMgr::Update(int thread_index, int thread_count)
             check_login_timeouts();
             g_stats.MaybeReport(
                 [this] {
-                    int users = 0;
+                    int users = 0, away = 0;
                     for (int i = 0; i < MAX_USERS; ++i)
                     {
                         Player &pl = arr_player[i];
                         lock_guard<mutex> gl{pl.m_slock};
-                        users += (pl.m_state != PLST_FREE && pl.m_state != PLST_CLOSING) ? 1 : 0;
+                        const PL_STATE st = pl.m_state;
+                        users += (st != PLST_FREE && st != PLST_CLOSING && st != PLST_AWAY) ? 1 : 0;
+                        away += st == PLST_AWAY ? 1 : 0;
                     }
+                    g_stats.awayPlayers = away;
                     return users;
                 },
                 [this] {

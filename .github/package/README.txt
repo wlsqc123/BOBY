@@ -71,6 +71,20 @@ veles\Veles.exe             3D 클라이언트 (Debug)
    그때는 접속 거부로 멈춥니다. 늘리려면 관리자 명령 프롬프트에서:
      netsh int ipv4 set dynamicport tcp start=10000 num=55000
 
+서버 끄기
+---------
+- 서버 창에서 Ctrl+C (또는 창 닫기): 새 접속을 막고, 모든 연결을 정상 종료(FIN)하고, 진행 중인 게임 결과를
+  DB 에 저장한 뒤 끝납니다. 로그 마지막 줄: "[shutdown] done in ... ms: N games saved on shutdown".
+- 창을 닫는 경우 Windows 는 약 5초만 기다려 주므로 Ctrl+C 를 권장합니다.
+
+재접속
+------
+- 게임 중 연결을 잃으면(리셋, 송신 실패, --idle-timeout 동안 아무것도 받지 못함) 서버가 그 자리를 30초 지킵니다
+  (--reconnect-grace N, 0 이면 끔). 정상 종료는 나간 것으로 처리합니다.
+- 2D 클라이언트는 게임 중 끊기면 1초 뒤 로그인 때 받은 토큰으로 같은 자리에 돌아갑니다. K: 연결을 끊어 보기.
+- 서버 옵션 --idle-timeout 20 을 주면 케이블이 빠진 것처럼 아무 신호 없이 사라진 연결도 20초 뒤 잃은 것으로 봅니다.
+- LoadTest --soak ... --reconnect-pct 30: 나갈 때 30% 는 연결을 끊어 버리고 토큰으로 같은 게임에 돌아옵니다.
+
 장기 실행 테스트 (메모리 / 핸들 누수, 접속 반복)
 ------------------------------------------------
 1. 서버:  server\TCPServer.exe 9000 --stats server.csv --quiet --max-conn-per-ip 0

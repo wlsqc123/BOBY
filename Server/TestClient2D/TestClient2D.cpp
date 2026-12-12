@@ -10,6 +10,7 @@
 //  - 봇은 플레이어 AI(PlayerAI.h)가 조종한다: 나를 따라다니며 엄호 (Escort).
 //    P (또는 --autopilot): 내 캐릭터도 AI 가 조종 -> 4명 모두 알아서 게임을 진행 (Clear)
 //  - F2 (또는 --tester): 패킷 테스터 창. 주고받은 패킷 목록과 내용, 패킷 직접 보내기, 파일 기록 (PacketTesterWindow.h)
+//  - 게임 중 연결이 끊기면 1초 뒤 로그인 때 받은 토큰으로 같은 자리에 다시 접속한다. K: 연결을 끊어 보기 (RST)
 
 #include "GameSession.h"
 #include "MapView.h"
@@ -73,6 +74,7 @@ const wchar_t *StateName(SessionState s)
     case SessionState::Lobby: return L"Lobby";
     case SessionState::InGame: return L"InGame";
     case SessionState::Ending: return L"Ending";
+    case SessionState::Reconnecting: return L"Reconnecting";
     }
     return L"?";
 }
@@ -472,12 +474,43 @@ void SendMyInput(ULONGLONG now)
     g_me->SendInput(in, look, cam, shoot);
 }
 
+// 재접속: 게임 중 연결이 끊기면 잠시 뒤 토큰으로 같은 자리에 돌아간다
+ULONGLONG g_resumeAt = 0;
+SessionState g_prevState = SessionState::Disconnected;
+
+void UpdateReconnect(ULONGLONG now)
+{
+    const SessionState st = g_me->State();
+    if (g_prevState == SessionState::InGame && st == SessionState::Disconnected && g_me->SessionToken() != 0)
+        g_resumeAt = now + 1000; // 게임 중에 끊겼다
+    g_prevState = st;
+    if (g_resumeAt != 0 && now >= g_resumeAt && st == SessionState::Disconnected)
+    {
+        g_resumeAt = 0;
+        g_me->Reconnect(g_cfg.ip.c_str(), g_cfg.port);
+    }
+    if (st == SessionState::Reconnecting && g_me->ReconnectResult() >= 0 && g_me->ReconnectResult() != ReconnectOk)
+    {
+        if (g_me->ReconnectResult() == ReconnectRetry)
+        {
+            g_me->Close("");
+            g_prevState = SessionState::Disconnected;
+            g_resumeAt = now + 300;
+        }
+        else
+            g_me->SendLogin(); // 자리가 이미 정리됨: 로비부터
+    }
+}
+
 void Tick()
 {
     ULONGLONG now = GetTickCount64();
 
     if (g_me)
+    {
         g_me->Poll();
+        UpdateReconnect(now);
+    }
     for (auto &b : g_bots)
         b->Poll();
 
@@ -776,7 +809,7 @@ void DrawHud(HDC dc, const View &v)
 
     Text(dc, 10, v.h - 22, dim,
          L"WASD move | Mouse aim, LMB fire | R reload | E interact | Q item | Wheel zoom, Home reset | "
-         L"P autopilot | V sight | F2 packet tester | B/N zone warp, M dmg (server cheats) | C reconnect | Esc quit");
+         L"P autopilot | V sight | F2 packet tester | B/N zone warp, M dmg (server cheats) | C reconnect | K drop link | Esc quit");
 }
 
 void DrawLobby(HDC dc, const View &v)
@@ -901,6 +934,10 @@ void OnKeyDown(WPARAM key)
     case 'C':
         if (st == SessionState::Disconnected || st == SessionState::Ending)
             ConnectAll();
+        break;
+    case 'K':
+        if (st == SessionState::InGame)
+            g_me->Abort(); // 네트워크가 끊긴 것처럼 (서버는 자리를 지키고, 1초 뒤 토큰으로 돌아간다)
         break;
     case VK_SPACE:
         if (st == SessionState::Lobby || st == SessionState::WaitingLobby)

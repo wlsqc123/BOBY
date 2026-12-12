@@ -12,7 +12,10 @@ ServerMgr::ServerMgr() : gameState(game.MutableState())
 ServerMgr::~ServerMgr()
 {
     if (sock != INVALID_SOCKET)
+    {
+        shutdown(sock, SD_SEND); // FIN first: the server then treats it as leaving, not as a lost connection
         closesocket(sock);
+    }
 }
 
 void ServerMgr::err_display(char* msg)
@@ -64,6 +67,7 @@ void ServerMgr::Disconnect(const char* why)
     if (sock != INVALID_SOCKET)
     {
         cout << "disconnected: " << why << endl;
+        shutdown(sock, SD_SEND); // FIN first (see ~ServerMgr)
         closesocket(sock);
         sock = INVALID_SOCKET;
     }

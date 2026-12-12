@@ -18,8 +18,8 @@ private:
 
     vector<NPC> npc_;
 
-    chrono::system_clock::time_point lastUpdateDuration_;
-    chrono::system_clock::time_point lastUpdateTime_;
+    GameClock::time_point lastUpdateDuration_;
+    GameClock::time_point lastUpdateTime_;
 
     vector<INTERACTION> interactions_;
     vector<mapdata::Aabb> objectBoxes_; // interactions_[i] 의 충돌 박스 (오브젝트는 움직이지 않음)
@@ -27,11 +27,11 @@ private:
     vector<RangeAttack> rangeAttacks_;
 
     bool isSlowed_ = false;
-    chrono::system_clock::time_point slowEffectEndTime;
+    GameClock::time_point slowEffectEndTime;
     int currentZoneLevel_;
 
     vector<RangeAttack> stoneAttacks_;
-    chrono::system_clock::time_point lastStoneAttackTime_;
+    GameClock::time_point lastStoneAttackTime_;
 
     float updateSeconds_ = 0.f; // 지금 Update 가 처리하는 시간 (지난 Update 이후, 최대 0.1초)
 
@@ -125,6 +125,9 @@ public:
     void InitGame(int id[4]);
     // 게임 중 나간 플레이어를 뺀다. 남은 플레이어 수를 돌려준다.
     int RemovePlayer(int globalId);
+    // 재접속: oldId 의 자리를 newId 에게 넘긴다 (방 락 안에서 copy 로 캐릭터 상태를 옮기고, 그 자리에 지금 상태를
+    // SC_GAME_START 로 보낸다). 성공하면 방 안의 번호, 그 자리가 없으면 -1
+    int RebindPlayer(int oldId, int newId, const std::function<void()> &copy);
     // 모두 나간 방을 멈춘다 (AI 스레드가 더 이상 Update 하지 않음). 다음 InitGame 으로 다시 쓴다.
     void EndGame();
     // DB 저장용: 게임 시작부터 지금까지(끝났으면 끝날 때까지)의 시간, 보스를 잡았는지, 클리어 시간
@@ -168,7 +171,7 @@ public:
     static float GetPlayerHP(int id);
     XMFLOAT3 GetNPCPosition(int id);
 
-    chrono::system_clock::time_point currentUpdateTime;
-    chrono::system_clock::time_point startTime;
-    chrono::system_clock::time_point endTime;
+    GameClock::time_point currentUpdateTime;
+    GameClock::time_point startTime;
+    GameClock::time_point endTime;
 };

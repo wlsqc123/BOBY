@@ -50,13 +50,15 @@ public:
     mutex rm_l;
 
 
-    chrono::system_clock::time_point deltaTime;
-    chrono::system_clock::time_point currentTime;
+    GameClock::time_point deltaTime;
+    GameClock::time_point currentTime;
 
 
     void Initialize();
     void acceptClient();
-    void disconnect(int p_id);
+    // connection_lost: 연결을 잃음 (수신 실패 / 리셋, 송신 실패, 입력 없음). 게임 중이면 자리를 지키고 재접속을 기다린다.
+    // false: 정상 종료(FIN)나 서버가 끊음 (도배, 로그인 시간 초과): 바로 나간 것으로 처리
+    void disconnect(int p_id, bool connection_lost = false);
     void display_error(const char *msg, int err_no);
 
     void g_worker(HANDLE h_iocp, SOCKET l_socket);
@@ -80,6 +82,14 @@ public:
     // 플레이어마다 같은 큐(번호 % sendThreads)로 가므로 한 플레이어의 패킷 순서는 유지된다. 0 이면 틱 스레드가 직접 보낸다.
     int sendThreads = 2;
     void StartSenders(); // main 에서 틱 스레드보다 먼저
+
+    // 정상 종료 (Ctrl+C, 콘솔 닫기, --shutdown-after). 어느 스레드에서나 부를 수 있다.
+    //  1) 워커: 새 접속을 막고, 게임 중 / 재접속 대기 플레이어의 결과를 DB 큐에 넣고, 모든 연결을 FIN 으로 닫고 루프를 끝낸다
+    //  2) main: 틱 스레드, 송신 스레드를 멈추고(StopThreads), DB 큐를 다 처리한 뒤 끝난다
+    void RequestShutdown(const char *why);
+    void StopThreads(); // main: 워커가 끝난 뒤
+    bool ShuttingDown() const { return shuttingDown_.load(); }
+    int savedOnShutdown = 0; // 종료하며 저장한 게임 수 (워커가 셈, 로그용)
     void process_packet(int p_id, unsigned char *p_buf);
     int get_new_player_id(SOCKET p_socket);
     int get_new_room_id(int p_id);
@@ -101,7 +111,11 @@ public:
     void check_login_timeouts(); // 0번 틱 스레드가 1초마다
     // 아무 스레드에서나: 워커 스레드에게 이 접속을 끊으라고 맡긴다 (IOCP 큐로). 그사이 슬롯이 새 접속자에게
     // 넘어갔으면(serial 이 다르면) 아무것도 하지 않는다.
-    void request_disconnect(int p_id, unsigned int serial, const char *reason);
+    void request_disconnect(int p_id, unsigned int serial, const char *reason, bool connection_lost = false);
+
+    // 재접속 (main 에서 스레드를 만들기 전에 설정)
+    int reconnectGraceSec = 30; // 게임 중 연결을 잃은 뒤 자리를 지키는 시간 (0 이면 재접속 없음)
+    int idleTimeoutSec = 0;     // 게임 중 이만큼 아무것도 받지 못하면 연결을 잃은 것으로 본다 (0 이면 끔)
     void run_on_worker(std::function<void()> fn);
 
 private:
@@ -119,6 +133,14 @@ private:
         std::vector<SendJob> jobs;
     };
     std::unique_ptr<SendQueue[]> sendQueues_;
+    std::atomic<bool> shuttingDown_{false}, stopTicks_{false}, stopSenders_{false};
+    bool workerExit_ = false;     // 워커 스레드만
+    SOCKET listenSocket_ = INVALID_SOCKET;
+    void BeginShutdown();         // 워커 스레드
+    // 종료 중: FIN 을 보낸 뒤 클라이언트가 닫을 때까지 기다린다 (바로 closesocket 하면 받지 않은 입력이 남아 RST 가 된다)
+    bool draining_ = false;
+    GameClock::time_point drainDeadline_{}, lastDrainCheck_{};
+    void CheckDrain();            // 워커 스레드
     std::mutex sendPoolLock_;
     std::vector<EX_OVER *> sendPool_;
     EX_OVER *AcquireSendOver();
@@ -126,7 +148,12 @@ private:
     std::vector<std::thread> senders_;
     void SendLoop(int index);
 
-    std::unordered_map<unsigned long, int> ipConnections_; // IP 별 접속 수 (워커 스레드만 고친다)
+    std::unordered_map<unsigned long, int> ipConnections_;
+    std::unordered_map<unsigned long long, int> sessions_; // 재접속 토큰 -> 플레이어 슬롯 (워커 스레드만)
+    unsigned long long NewSessionToken();
+    void handle_reconnect(int p_id, unsigned long long token);
+    void expire_away(int p_id);
+    void forget_session(int p_id); // IP 별 접속 수 (워커 스레드만 고친다)
 
 public:
 
