@@ -129,8 +129,9 @@ jobs:
         if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerLifecycleTest.exe -Port 47901 -Title 'Lifecycle test' -ServerDir server-debug -ServerArgs '--workers 2'
 
+      # (수명 주기, 재접속, 장기 실행 테스트는 IOCP 워커 2개로 돌려서 여러 워커의 동시성 경로도 매번 확인한다)
       # 재접속: 게임 중 연결을 잃으면(RST, 입력 없음) 자리를 지키고, 토큰으로 같은 자리에 돌아오는지.
       # 정상 종료는 나간 것, 남의 토큰 / 모르는 토큰 / 유예 시간이 지난 토큰은 거절되는지 (유예 4초, 입력 없음 3초로 짧게)
       - name: Server reconnect test (fresh TCPServer.exe)
@@ -138,7 +139,7 @@ jobs:
         if: steps.server.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test ServerReconnectTest.exe -Port 47906 -Title 'Reconnect test' -ServerDir server-debug -ServerArgs '--reconnect-grace 4 --idle-timeout 3' -TestArgs '--grace 4 --idle 3'
+        run: ./.github/scripts/run-server-test.ps1 -Test ServerReconnectTest.exe -Port 47906 -Title 'Reconnect test' -ServerDir server-debug -ServerArgs '--reconnect-grace 4 --idle-timeout 3 --workers 2' -TestArgs '--grace 4 --idle 3'
 
       # 정상 종료: 게임 중 서버가 스스로 끝나면(--shutdown-after = Ctrl+C 와 같은 경로) 연결을 FIN 으로 닫고,
       # 게임 결과를 DB 큐에 넣고 다 처리한 뒤 종료 코드 0 으로 끝나는지 (실제 DB 저장 확인은 DB 테스트의 SQL Server 단계)
@@ -211,7 +212,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 20
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --reconnect-pct 30 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47905 -Title 'Soak test' -ServerDir server -ServerArgs '--stats ../../../soak-server.csv --stats-interval 60 --quiet --max-conn-per-ip 0 --workers 2' -TestArgs '--soak 10 --clients 1000 --churn 20-60 --reconnect-pct 30 --ramp 200 --threads 4 --dashboard 0 --html soak-dashboard.html --csv soak-client.csv --server-stats soak-server.csv --report soak-report.md' -Report soak-report.md
 
       # 스트레스 테스트: 봇을 200명씩 상한 없이 늘려 가며 단계마다 15초씩 재고, 기준을 처음 넘는 단계에서 멈춘다.
       # 서버는 --max-users 20000 으로 띄워서 서버의 접속 상한이 아니라 성능 한계에서 멈추게 한다.
@@ -225,14 +226,14 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47903 -Title 'Stress test' -ServerDir server -ServerArgs '--stats ../../../stress-server.csv --stats-interval 10 --quiet --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress-dashboard.html --csv stress-client.csv --server-stats stress-server.csv --report stress-report.md' -Report stress-report.md
 
-      # 비교용 (같은 커밋, 같은 러너): IOCP 워커 1개로 같은 테스트 (기본은 코어 수 / 2)
-      - name: Stress test baseline (1 IOCP worker)
+      # 비교용 (같은 커밋, 같은 러너): IOCP 워커 2개로 같은 테스트 (기본은 1개)
+      - name: Stress test comparison (2 IOCP workers)
         id: stress_single
         if: steps.server_release.outcome == 'success' && steps.testclient.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 30
         shell: pwsh
-        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (1 IOCP worker)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --workers 1 --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress1-dashboard.html --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
+        run: ./.github/scripts/run-server-test.ps1 -Test LoadTest.exe -Port 47904 -Title 'Stress test (2 IOCP workers)' -ServerDir server -ServerArgs '--stats ../../../stress1-server.csv --stats-interval 10 --quiet --workers 2 --max-conn-per-ip 0 --max-users 20000' -TestArgs '--step 200 --step-seconds 15 --ramp 200 --threads 4 --dashboard 0 --html stress1-dashboard.html --csv stress1-client.csv --server-stats stress1-server.csv --report stress1-report.md' -Report stress1-report.md
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.load.outcome != 'skipped'
@@ -318,7 +319,7 @@ jobs:
             'CrashDump'    = '${{ steps.crash.outcome }}'
             'SoakTest'     = '${{ steps.soak.outcome }}'
             'StressTest'   = '${{ steps.stress.outcome }}'
-            'StressOneWorker' = '${{ steps.stress_single.outcome }}'
+            'StressTwoWorkers' = '${{ steps.stress_single.outcome }}'
           }
           # 스트레스 테스트는 한계를 찾는 용도라 실패로 치지 않는다 (결과 표만 남김)
           $failed = @($results.GetEnumerator() | Where-Object { $_.Key -notlike 'Stress*' -and $_.Value -ne 'success' })

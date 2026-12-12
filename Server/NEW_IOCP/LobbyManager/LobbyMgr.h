@@ -90,7 +90,7 @@ public:
     //  - 드문 일: 접속, 로비 패킷, 끊기, 재접속, DB 결과, 만료 -> lobbyMutex_ 하나로 한 번에 하나씩
     //    (예전에 "워커 스레드만 고친다" 였던 상태: 로비 / 방 배정, 세션 토큰, IP 별 접속 수, 접속 상태 바꾸기)
     //  - 락 순서: lobbyMutex_ -> 플레이어 락(m_slock) -> 방 락. 플레이어 락이나 방 락을 잡은 채 lobbyMutex_ 를 잡지 않는다
-    int workerThreads = 2;
+    int workerThreads = 1;
     void SetListenSocket(SOCKET s) { listenSocket_ = s; } // main 에서 워커를 만들기 전에
 
     // 정상 종료 (Ctrl+C, 콘솔 닫기, --shutdown-after). 어느 스레드에서나 부를 수 있다.

@@ -66,7 +66,7 @@ int main(int argc, char *argv[])
     //  --max-conn-per-ip N     : IP 하나의 동시 접속 수 (0: 제한 없음). 기본 32
     //  --shutdown-after N : N 초 뒤 정상 종료 (Ctrl+C 와 같은 경로, 테스트용)
     //  --crash-test N   : N 초 뒤 일부러 크래시 (크래시 덤프가 남는지 확인용)
-    //  --workers N      : IOCP 워커 스레드 수 (수신, 송신 완료, 접속 처리). 기본 CPU 코어 수 / 2 (1~4)
+    //  --workers N      : IOCP 워커 스레드 수 (수신, 송신 완료, 접속 처리). 기본 1 ([stats] 의 사용률을 보고 늘린다)
     //  --send-threads N : 게임 패킷의 WSASend 를 맡을 스레드 수 (기본 2, 0 이면 틱 스레드가 직접 보냄)
     //  --reconnect-grace N : 게임 중 연결을 잃은 플레이어의 자리를 지키는 시간 (초, 기본 30, 0 이면 재접속 없음)
     //  --idle-timeout N : 게임 중 N 초 동안 아무것도 받지 못하면 연결을 잃은 것으로 본다 (기본 0 = 끔)
@@ -82,7 +82,9 @@ int main(int argc, char *argv[])
     int shutdown_after_seconds = 0;
     int max_users = kDefaultMaxUsers;
     int send_threads = 2;
-    int worker_threads = (std::max)(1, (std::min)(4, static_cast<int>(cores) / 2));
+    // 기본 1: 4코어 CI 에서 재 보니 워커 1개가 4,000명에서도 57% 만 바빴고, 2개로 늘리면 같은 PC 의 다른 스레드와
+    // 코어를 나눠 써서 오히려 틱이 느려졌다. [stats] 의 IOCP 워커 사용률이 높아지면 --workers 로 늘린다
+    int worker_threads = 1;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
