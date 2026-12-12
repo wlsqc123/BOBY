@@ -273,6 +273,10 @@ void LobbyMgr::g_worker(HANDLE h_iocp, SOCKET l_socket)
             else
             {
                 ++g_stats.accepts;
+                // AcceptEx 로 받은 소켓은 이걸 해 줘야 보통 소켓처럼 shutdown / getpeername 이 된다.
+                // (예전에는 빠져 있어서 정상 종료의 shutdown(SD_SEND) 이 WSAENOTCONN 으로 실패했고, FIN 이 가지 않았다)
+                setsockopt(ex_over->m_csocket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                           reinterpret_cast<const char *>(&l_socket), sizeof(l_socket));
                 // 접속한 쪽의 IP (AcceptEx 가 버퍼에 주소를 남긴다). IP 하나의 동시 접속 수를 제한한다.
                 sockaddr *local = nullptr, *remote = nullptr;
                 int local_len = 0, remote_len = 0;
@@ -624,8 +628,9 @@ void LobbyMgr::BeginShutdown()
         {
             lock_guard<mutex> gl{pl.m_slock};
             st = pl.m_state;
-            if (st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME)
-                ::shutdown(pl.m_socket, SD_SEND); // 클라이언트에게 FIN (정상 종료로 보이게)
+            if ((st == PLST_CONNECTED || st == PLST_INLOBBY || st == PLST_INGAME) &&
+                ::shutdown(pl.m_socket, SD_SEND) == SOCKET_ERROR) // 클라이언트에게 FIN (정상 종료로 보이게)
+                LOG_WARN("[shutdown] player %d: shutdown(send) failed, WSA error %d", i, WSAGetLastError());
         }
         if (st == PLST_AWAY)
         {
